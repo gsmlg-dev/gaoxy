@@ -583,6 +583,11 @@ defmodule Gaoxy.HTTP.WebSocket do
 
   def timeout(ws) do
     _ = send_frame(ws, :close, <<1001::16>>)
+    :ok
+  catch
+    # A timed-out call can still complete. Never retry this terminal frame.
+    :exit, {:timeout, {GenServer, :call, _}} -> :ok
+  after
     terminate(ws, :timeout)
   end
 

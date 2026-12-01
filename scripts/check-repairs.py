@@ -58,6 +58,7 @@ SUITES = {
         ('apps/gaoxy_http/test/websocket_configured_limits_test.exs', 5),
         ('apps/gaoxy_http/test/websocket_incremental_frame_test.exs', 15),
         ('apps/gaoxy_http/test/websocket_lifecycle_config_test.exs', 3),
+        ('apps/gaoxy_http/test/websocket_idle_close_test.exs', 2),
         ('apps/gaoxy/test/websocket_accounting_test.exs', 4),
         ('apps/gaoxy_http/test/websocket_application_options_test.exs', 2),
         ('apps/gaoxy_http/test/stream_lifetime_config_test.exs', 3),
