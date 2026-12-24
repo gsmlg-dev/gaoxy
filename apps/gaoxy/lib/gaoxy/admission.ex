@@ -1,7 +1,7 @@
 defmodule Gaoxy.Admission do
   @moduledoc false
   use GenServer
-  alias Gaoxy.{Lifecycle, Telemetry}
+  alias Gaoxy.{Lifecycle, ResourceBudget, Telemetry}
   alias Gaoxy.Admission.{Accounting, Budget, WorkerBootstrap}
 
   def start_link({limits, scope}), do: GenServer.start_link(__MODULE__, {limits, scope})
@@ -422,7 +422,7 @@ defmodule Gaoxy.Admission do
 
   def handle_call({action, ref, bytes, operation, deadline}, {pid, _}, state)
       when action in [:update_until, :repartition_until] do
-    fingerprint = :crypto.hash(:sha256, :erlang.term_to_binary({action, pid, ref, bytes}))
+    fingerprint = ResourceBudget.fingerprint({action, pid, ref, bytes})
     cached = state.update_receipts[operation]
 
     cond do
@@ -507,8 +507,7 @@ defmodule Gaoxy.Admission do
         {pid, _},
         state
       ) do
-    fingerprint =
-      :crypto.hash(:sha256, :erlang.term_to_binary({pid, :finish_stream_resources, parent, ref}))
+    fingerprint = ResourceBudget.fingerprint({pid, :finish_stream_resources, parent, ref})
 
     cached = state.update_receipts[operation]
 
@@ -1634,7 +1633,7 @@ defmodule Gaoxy.Admission do
   end
 
   defp cancel_fingerprint(parent, owner, token),
-    do: :crypto.hash(:sha256, :erlang.term_to_binary({owner, :cancel_spawn, parent, token}))
+    do: ResourceBudget.fingerprint({owner, :cancel_spawn, parent, token})
 
   defp remember_cancel(state, parent, owner, token) do
     operation = {:cancel_spawn, token}

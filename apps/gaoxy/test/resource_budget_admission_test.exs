@@ -1677,6 +1677,30 @@ defmodule Gaoxy.ResourceBudget.AdmissionTest do
     assert %{usage: 20} = snapshot(b)
   end
 
+  test "admission retries keep their identity across distribution startup and shutdown" do
+    b = budget()
+    g = gate(b)
+    assert {:ok, lease} = Admission.acquire(g, 10)
+    before_start = make_ref()
+    before_stop = make_ref()
+    assert :ok = Admission.update_until(g, lease, 20, before_start, deadline())
+    assert {:ok, _} = :net_kernel.start(:"gaoxy_admission_test@127.0.0.1", %{dist_listen: false})
+
+    try do
+      assert :ok = Admission.update_until(g, lease, 20, before_start, deadline())
+      assert :ok = Admission.update_until(g, lease, 30, before_stop, deadline())
+    after
+      :ok = Node.stop()
+    end
+
+    assert :ok = Admission.update_until(g, lease, 30, before_stop, deadline())
+
+    assert {:error, :operation_conflict} =
+             Admission.update_until(g, lease, 31, before_stop, deadline())
+
+    assert %{usage: 30} = snapshot(b)
+  end
+
   test "ambiguous update retains its terminal rejection for identical retries" do
     b = {server, _} = budget()
     g = gate(b)
@@ -1922,13 +1946,22 @@ defmodule Gaoxy.ResourceBudget.AdmissionTest do
 
     assert %{usage: 0, leases: 0} = snapshot(b)
 
-    ledger =
-      Gaoxy.ResourceBudget.Supervisor.name(
-        Gaoxy.ResourceBudget.Ledger,
-        elem(server, 1) |> elem(2)
-      )
+    # An instance with a surviving service registration cannot be retired.
+    scope = {:instance, instance}
 
-    assert :sys.get_state(ledger).services == %{}
+    assert {:ok, _} =
+             ResourceBudget.set_registration_mode(server, scope, :draining, 1, deadline())
+
+    assert {:ok, _} =
+             ResourceBudget.retire_registration(
+               server,
+               scope,
+               %{terminal: :confirmed},
+               2,
+               deadline()
+             )
+
+    assert {:error, :unknown_instance} = snapshot(b)
   end
 
   test "empty production instance exposes public snapshot and retires its scope" do

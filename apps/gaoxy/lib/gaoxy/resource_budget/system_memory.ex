@@ -11,6 +11,7 @@ defmodule Gaoxy.ResourceBudget.SystemMemory do
   @unsigned_maximum 18_446_744_073_709_551_615
   @max_file 1_048_576
   @max_native 65_536
+  @cache_counters ~w(file inactive_file file_dirty file_writeback)
 
   @doc "Returns a structured capacity snapshot; unreliable detection has nil capacity."
   def detect(options \\ []) do
@@ -296,9 +297,45 @@ defmodule Gaoxy.ResourceBudget.SystemMemory do
 
     # A nested mount can intercept a directory or an individual controller file.
     # Its missing files must not be interpreted as an unlimited cgroup ceiling.
-    Enum.all?(ancestors(leaf, root), fn directory ->
-      Enum.all?(files, &(visible_mount(Path.join(directory, &1), mounts) == controller.id))
-    end)
+    (version != :v2 or visible_mount(Path.join(leaf, "memory.stat"), mounts) == controller.id) and
+      Enum.all?(ancestors(leaf, root), fn directory ->
+        Enum.all?(files, &(visible_mount(Path.join(directory, &1), mounts) == controller.id))
+      end)
+  end
+
+  # The inactive file LRU excludes swap-backed pages. Discount all pending
+  # writes, even if some are actually on the active LRU. These optional stats
+  # can only reduce a charge when every counter is unambiguous and plausible.
+  @doc false
+  def clean_inactive_file_bytes(path, current, read_file) do
+    with {:ok, data} <- read(read_file, Path.join(path, "memory.stat")),
+         %{
+           "file" => file,
+           "inactive_file" => inactive,
+           "file_dirty" => dirty,
+           "file_writeback" => writeback
+         } <- Enum.reduce_while(lines(data), %{}, &cache_counter/2),
+         true <- inactive <= file and file <= current do
+      max(0, inactive - dirty - writeback)
+    else
+      _ -> 0
+    end
+  end
+
+  defp cache_counter(line, counters) do
+    case String.split(line) do
+      [key, value] when key in @cache_counters and not is_map_key(counters, key) ->
+        case decimal(value, @maximum) do
+          {:ok, bytes} -> {:cont, Map.put(counters, key, bytes)}
+          _ -> {:halt, :invalid}
+        end
+
+      [key | _] when key in @cache_counters ->
+        {:halt, :invalid}
+
+      _ ->
+        {:cont, counters}
+    end
   end
 
   defp controller_limits(locations, read_file) do

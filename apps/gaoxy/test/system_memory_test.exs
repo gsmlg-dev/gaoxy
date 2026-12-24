@@ -178,6 +178,21 @@ defmodule Gaoxy.ResourceBudget.SystemMemoryTest do
     assert {:error, :safety_sample_unavailable} = sample
   end
 
+  test "an overmounted memory.stat cannot supply file cache credit" do
+    rows =
+      podman_mounts() ++
+        ["1510 1508 254:0 /fake #{@mount}/memory.stat rw - ext4 /dev/root rw"]
+
+    {_snapshot, sample} =
+      mounted_memory(rows, %{
+        (@mount <> "/memory.current") => Integer.to_string(@gib),
+        (@mount <> "/memory.stat") =>
+          "file #{@gib}\ninactive_file #{@gib}\nfile_dirty 0\nfile_writeback 0\n"
+      })
+
+    assert {:error, :safety_sample_unavailable} = sample
+  end
+
   test "visible controller roots still reject traversal after hiding older mounts" do
     rows =
       List.replace_at(

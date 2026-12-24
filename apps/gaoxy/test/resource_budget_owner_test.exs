@@ -49,6 +49,11 @@ defmodule Gaoxy.ResourceBudget.OwnerTest do
     {sup, server}
   end
 
+  defp budget_child(supervisor, module) do
+    {^module, pid, :worker, _} = List.keyfind(Supervisor.which_children(supervisor), module, 0)
+    pid
+  end
+
   defp scope(
          server,
          instance_policy \\ %{},
@@ -393,6 +398,24 @@ defmodule Gaoxy.ResourceBudget.OwnerTest do
     assert {:ok, ^a} = api(:reserve, [c, self(), :writer, 10, 1, d - 10_000])
     assert {:error, :operation_conflict} = reserve(c, 11, 1)
     assert %{usage: 10} = snapshot(server, i)
+  end
+
+  test "distribution startup preserves reservation receipts for local owners" do
+    {_, server} = setup_budget()
+    {instance, client} = scope(server)
+    assert {:ok, receipt} = reserve(client, 10, 1)
+    assert {:ok, _} = :net_kernel.start(:"gaoxy_owner_test@127.0.0.1", %{dist_listen: false})
+
+    try do
+      assert {:ok, ^receipt} = reserve(client, 10, 1)
+      assert {:error, :operation_conflict} = reserve(client, 11, 1)
+      assert %{usage: 10} = snapshot(server, instance)
+      assert {:ok, _} = release(client, receipt, 2)
+    after
+      :ok = Node.stop()
+    end
+
+    assert %{usage: 0} = snapshot(server, instance)
   end
 
   test "expired fresh mutation does not commit and rejection retry is stable" do
@@ -947,14 +970,9 @@ defmodule Gaoxy.ResourceBudget.OwnerTest do
   end
 
   test "expired mailbox mutation never allocates after its absolute deadline" do
-    {_, server} = setup_budget()
+    {supervisor, server} = setup_budget()
     {i, c} = scope(server)
-
-    ledger =
-      Gaoxy.ResourceBudget.Supervisor.name(
-        Gaoxy.ResourceBudget.Ledger,
-        elem(server, 1) |> elem(2)
-      )
+    ledger = budget_child(supervisor, Gaoxy.ResourceBudget.Ledger)
 
     :ok = :sys.suspend(ledger)
 
@@ -1274,9 +1292,12 @@ defmodule Gaoxy.ResourceBudget.OwnerTest do
              snapshot(server, i)
   end
 
-  test "owner names are scoped to the current BEAM node" do
-    assert {:global, {current_node, Gaoxy.ResourceBudget.Authority, :gaoxy}} = api(:server, [])
-    assert current_node == node()
+  test "the VM budget resolves locally and independently of other budget identities" do
+    {_, other} = setup_budget()
+    authority = GenServer.whereis(Budget.server())
+    assert is_pid(authority) and node(authority) == node()
+    assert authority != GenServer.whereis(other)
+    assert :ok = Budget.refresh(Budget.server())
   end
 
   test "live parent enumerates canonical post-crash allocation revisions in bounded pages" do
@@ -1629,7 +1650,7 @@ defmodule Gaoxy.ResourceBudget.OwnerTest do
        }}
     end
 
-    {_, server} = setup_budget(capacity_probe: capacity, safety_probe: safety)
+    {supervisor, server} = setup_budget(capacity_probe: capacity, safety_probe: safety)
     {i, _} = scope(server)
     assert_receive {:capacity_probe, _}
 
@@ -1639,10 +1660,9 @@ defmodule Gaoxy.ResourceBudget.OwnerTest do
       0 -> :ok
     end
 
-    identity = elem(elem(server, 1), 2)
-    sampler = Gaoxy.ResourceBudget.Supervisor.name(Gaoxy.ResourceBudget.Sampler, identity)
+    sampler = budget_child(supervisor, Gaoxy.ResourceBudget.Sampler)
     Agent.update(control, &%{&1 | block_next: true})
-    send(GenServer.whereis(sampler), :tick)
+    send(sampler, :tick)
     assert_receive {:safety_only_probe, worker}
     Agent.update(control, &%{&1 | capacity: 200 * @mib})
     first = :gen_server.send_request(sampler, :refresh)
@@ -1674,13 +1694,8 @@ defmodule Gaoxy.ResourceBudget.OwnerTest do
       end)
     end
 
-    {_, server} = setup_budget(now: now)
-    identity = elem(elem(server, 1), 2)
-
-    ledger =
-      GenServer.whereis(
-        Gaoxy.ResourceBudget.Supervisor.name(Gaoxy.ResourceBudget.Ledger, identity)
-      )
+    {supervisor, server} = setup_budget(now: now)
+    ledger = budget_child(supervisor, Gaoxy.ResourceBudget.Ledger)
 
     Agent.update(clock, &%{&1 | ledger: ledger})
     {server, clock}

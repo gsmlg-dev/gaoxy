@@ -1,5 +1,6 @@
 defmodule Gaoxy.ResourceBudget.Safety do
   @moduledoc "Independent physical/OOM headroom and process safety observations."
+  alias Gaoxy.ResourceBudget.SystemMemory
   @maximum 9_223_372_036_854_775_807
   @mib 1_048_576
 
@@ -114,7 +115,7 @@ defmodule Gaoxy.ResourceBudget.Safety do
       if is_integer(detected) and (is_nil(visible) or visible > detected) do
         {:error, :safety_sample_unavailable}
       else
-        remaining = Enum.map(finite, &max(0, &1.limit - &1.current))
+        remaining = Enum.map(finite, &max(0, &1.limit - &1.charge))
         {:ok, Enum.min(remaining, fn -> nil end), Enum.any?(observations, & &1.high?)}
       end
     end
@@ -127,7 +128,7 @@ defmodule Gaoxy.ResourceBudget.Safety do
           # v1 parents without hierarchical accounting do not constrain children.
           case applies?(type, path, leaf, read) do
             {:ok, true} ->
-              case observation(type, path, read) do
+              case observation(type, path, leaf, read) do
                 {:ok, row} ->
                   {:cont, {:ok, [row | acc]}}
 
@@ -170,7 +171,7 @@ defmodule Gaoxy.ResourceBudget.Safety do
     end
   end
 
-  defp observation(type, path, read) do
+  defp observation(type, path, leaf, read) do
     max_file = if type == :v2, do: "memory.max", else: "memory.limit_in_bytes"
     current_file = if type == :v2, do: "memory.current", else: "memory.usage_in_bytes"
 
@@ -181,12 +182,19 @@ defmodule Gaoxy.ResourceBudget.Safety do
       {:ok, raw} ->
         with {:ok, limit} <- limit(raw, type) do
           if is_nil(limit) and type == :v1 do
-            {:ok, %{limit: nil, current: 0, high?: false}}
+            {:ok, %{limit: nil, charge: 0, high?: false}}
           else
             with {:ok, raw_current} <- read.(Path.join(path, current_file)),
                  {:ok, current} <- integer(raw_current),
                  {:ok, high?} <- high(type, path, current, read) do
-              {:ok, %{limit: limit, current: current, high?: high?}}
+              # memory.high always uses raw usage. Ancestor statistics may
+              # include protected sibling cache, so only credit the leaf.
+              charge =
+                if type == :v2 and path == leaf and is_integer(limit),
+                  do: current - SystemMemory.clean_inactive_file_bytes(path, current, read),
+                  else: current
+
+              {:ok, %{limit: limit, charge: charge, high?: high?}}
             else
               _ -> {:error, :safety_sample_unavailable}
             end

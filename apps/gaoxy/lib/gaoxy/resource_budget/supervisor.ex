@@ -17,5 +17,7 @@ defmodule Gaoxy.ResourceBudget.Supervisor do
     )
   end
 
-  def name(module, identity), do: {:global, {node(), module, identity}}
+  # The VM's budget must survive distribution changes and Registry restarts.
+  def name(module, :gaoxy), do: module
+  def name(module, identity), do: {:via, Registry, {Gaoxy.Registry, {module, identity}}}
 end

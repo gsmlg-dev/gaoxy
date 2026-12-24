@@ -1,6 +1,7 @@
 defmodule Gaoxy.HTTP.ResourceBudgetH1Test do
   use ExUnit.Case, async: false
   alias Gaoxy.HTTP.{Exchange, Response}
+  alias Gaoxy.ResourceBudget
   @timeout 3_000
 
   defmodule Endpoint do
@@ -27,6 +28,47 @@ defmodule Gaoxy.HTTP.ResourceBudgetH1Test do
         {:error, reason, next} -> {:error, reason, next}
       end
     end
+  end
+
+  test "existing requests and new listeners share a budget across distribution startup" do
+    refute Node.alive?()
+    authority = GenServer.whereis(ResourceBudget.server())
+    assert is_pid(authority)
+    assert :ok = ResourceBudget.refresh(ResourceBudget.server())
+    first = server()
+    a = connect(first)
+    request(a, "/before")
+    assert_receive {:budget_h1, wa, "/before"}, @timeout
+
+    # Exercise the node name change without requiring epmd or opening a distribution port.
+    assert {:ok, _} = :net_kernel.start(:"gaoxy_budget_test@127.0.0.1", %{dist_listen: false})
+
+    try do
+      assert Node.alive?()
+      assert ^authority = GenServer.whereis(ResourceBudget.server())
+      assert :ok = ResourceBudget.refresh(ResourceBudget.server())
+      second = server()
+      b = connect(second)
+      request(b, "/after")
+      assert_receive {:budget_h1, wb, "/after"}, @timeout
+
+      for listener <- [first, second] do
+        assert %{active_requests: 1, vm: %{requests: 2}} = Gaoxy.resource_budget(listener)
+      end
+
+      send(wa, :respond)
+      send(wb, :respond)
+      assert response(a) == {200, "/before"}
+      assert response(b) == {200, "/after"}
+      :gen_tcp.close(a)
+      :gen_tcp.close(b)
+      await(first, &(&1.vm.requests == 0 and &1.vm.connections == 0))
+    after
+      :ok = Node.stop()
+    end
+
+    assert ^authority = GenServer.whereis(ResourceBudget.server())
+    assert :ok = ResourceBudget.refresh(ResourceBudget.server())
   end
 
   test "independent H1 connections count requests separately and release keep-alive ownership" do

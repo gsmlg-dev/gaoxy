@@ -44,6 +44,7 @@ defmodule Gaoxy.ResourceBudget do
   original receipt; other mutations fail, and eviction never reopens a handle.
   """
 
+  @doc "Returns the VM-local server reference. Pass it unchanged to budget operations."
   def server, do: Gaoxy.ResourceBudget.Supervisor.name(Gaoxy.ResourceBudget.Authority, :gaoxy)
 
   def set_registration_mode(server, scope, mode, operation, deadline),
@@ -141,8 +142,7 @@ defmodule Gaoxy.ResourceBudget do
          do: Gaoxy.ResourceBudget.Sampler.refresh(sampler)
   end
 
-  # Hash outside the state owners: receipts retain fixed-size fingerprints,
-  # including rejected inputs, instead of retaining arbitrary caller arguments.
+  # Hash outside the state owners so receipts retain fixed-size fingerprints.
   defp mutation(client, operation, deadline, action),
     do:
       call(
@@ -159,7 +159,10 @@ defmodule Gaoxy.ResourceBudget do
         deadline
       )
 
-  defp fingerprint(action), do: :crypto.hash(:sha256, :erlang.term_to_binary(action))
+  # Receipts never leave this VM. Local encoding keeps PID and reference
+  # identities stable when distribution starts or stops between retries.
+  @doc false
+  def fingerprint(action), do: :crypto.hash(:sha256, :erlang.term_to_binary(action, [:local]))
 
   defp call(server, request, deadline \\ nil) do
     timeout =

@@ -3,6 +3,9 @@
 Gaoxy coordinates memory admission across instances in one BEAM VM. Each
 instance owns service, connection and request/stream allocations in one shared
 ledger. Multiple ListenerSet roles or Phoenix Endpoints share the VM pool.
+Starting or stopping Erlang distribution preserves the same ledger, active
+reservations and retry receipts. Pass the reference from
+`Gaoxy.ResourceBudget.server/0` unchanged to budget operations.
 Separate operating-system processes require operator capacity partitioning;
 this pool is not a machine-wide allocator.
 
@@ -110,6 +113,15 @@ intervals. Samples older than three seconds or unavailable required observations
 reject new growth with `:safety_sample_unavailable`; insufficient headroom uses
 `:system_memory_pressure`. Sampling does not turn fluctuating free memory into
 a smaller capacity policy. Process credits guard new worker creation separately.
+
+For a finite Linux cgroup v2 limit on the process's own cgroup, the sampler
+estimates reclaimable file cache as
+`max(0, inactive_file - file_dirty - file_writeback)` from `memory.stat`.
+It deducts that estimate from `memory.current` when checking `memory.max`.
+Missing or inconsistent cache counters give no credit. The kernel's
+`memory.high` threshold and all ancestor limits still use raw usage.
+The sampler takes the smallest available physical or controller headroom
+and reserves the greater of 16 MiB and 5% of capacity before admitting growth.
 
 Usage describes tracked ownership and commitments, not total BEAM RSS, kernel
 socket memory or byte-perfect native allocator overhead. Public QUIC buffer byte

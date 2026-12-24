@@ -3,6 +3,7 @@ defmodule Gaoxy.ResourceBudget.SafetyTest do
   @moduletag :unit
   alias Gaoxy.ResourceBudget.Safety
   @mib 1_048_576
+  @capacity 768 * @mib
 
   defp check(projected, sample, options \\ []) do
     apply(Safety, :check, [
@@ -106,6 +107,128 @@ defmodule Gaoxy.ResourceBudget.SafetyTest do
     assert data.available_bytes == 512_000_000
     assert data.cgroup_headroom_bytes == 500_000_000
     refute data.high_pressure?
+  end
+
+  test "clean inactive file cache admits bounded work during sequential reads" do
+    for {current, file, inactive} <- [
+          {797_827_072, 356_573_184, 44_974_080},
+          {779_329_536, 452_136_960, 256_557_056}
+        ] do
+      sample = linux_sample(current, file_stats(file, inactive))
+      room = @capacity - current + inactive - Safety.headroom(@capacity)
+
+      assert :ok = Safety.check(usage(0, @mib), sample, @capacity, 1000, %{})
+      assert :ok = Safety.check(usage(0, room), sample, @capacity, 1000, %{})
+
+      assert {:error, :system_memory_pressure} =
+               Safety.check(usage(1, room), sample, @capacity, 1000, %{})
+    end
+  end
+
+  test "anonymous, active, dirty and writeback pages cannot fund new work" do
+    for stats <- [
+          file_stats(0, 0),
+          file_stats(512 * @mib, 0),
+          file_stats(512 * @mib, 80 * @mib, 30 * @mib, 25 * @mib),
+          file_stats(512 * @mib, 40 * @mib, 80 * @mib)
+        ] do
+      sample = linux_sample(@capacity - @mib, stats)
+
+      assert {:error, :system_memory_pressure} =
+               Safety.check(usage(0, @mib), sample, @capacity, 1000, %{})
+    end
+  end
+
+  test "unusable optional cache counters leave the raw controller headroom intact" do
+    current = @capacity - @mib
+    valid = file_stats(200 * @mib, 100 * @mib)
+
+    for stats <- [
+          nil,
+          "",
+          String.replace(valid, "file_writeback 0\n", ""),
+          valid <> "file_dirty 0\n",
+          valid <> "inactive_file invalid\n",
+          String.replace(valid, "file_dirty 0", "file_dirty -1"),
+          String.replace(valid, "file_dirty 0", "file_dirty 0 junk"),
+          file_stats(@capacity, 100 * @mib),
+          file_stats(100 * @mib, 200 * @mib),
+          file_stats(9_223_372_036_854_775_808, 100 * @mib),
+          valid <> String.duplicate("x", 1_048_576)
+        ] do
+      sample = linux_sample(current, stats)
+      assert sample.cgroup_headroom_bytes == @mib
+
+      assert {:error, :system_memory_pressure} =
+               Safety.check(usage(1), sample, @capacity, 1000, %{})
+    end
+  end
+
+  test "cache credit respects raw memory.high, physical availability and enclosing limits" do
+    current = @capacity - @mib
+    stats = file_stats(512 * @mib, 256 * @mib)
+
+    for overrides <- [
+          %{"/cg/work/memory.high" => Integer.to_string(current)},
+          %{"/proc/meminfo" => "MemAvailable: 1024 kB\n"},
+          %{
+            "/cg/memory.max" => Integer.to_string(2 * @capacity),
+            "/cg/memory.current" => Integer.to_string(2 * @capacity - @mib),
+            "/cg/memory.high" => "max",
+            "/cg/memory.stat" => stats
+          }
+        ] do
+      sample = linux_sample(current, stats, overrides)
+
+      assert {:error, :system_memory_pressure} =
+               Safety.check(usage(0, @mib), sample, @capacity, 1000, %{})
+    end
+  end
+
+  defp file_stats(file, inactive, dirty \\ 0, writeback \\ 0) do
+    """
+    file #{file}
+    file_writeback #{writeback}
+    inactive_file #{inactive}
+    workingset_refault_file 17
+    file_dirty #{dirty}
+    """
+  end
+
+  defp linux_sample(current, stats, overrides \\ %{}) do
+    files =
+      Map.merge(
+        %{
+          "/proc/meminfo" => "MemAvailable: 1048576 kB\n",
+          "/cg/work/memory.max" => Integer.to_string(@capacity),
+          "/cg/work/memory.current" => Integer.to_string(current),
+          "/cg/work/memory.high" => "max",
+          "/cg/work/memory.stat" => stats
+        },
+        overrides
+      )
+
+    read = fn path ->
+      case Map.get(files, path) do
+        data when is_binary(data) -> {:ok, data}
+        _ -> {:error, :enoent}
+      end
+    end
+
+    detection = %{
+      capacity: @capacity,
+      cgroup_limit_bytes: @capacity,
+      metadata: %{controller_locations: [{:v2, "/cg/work", "/cg"}]}
+    }
+
+    assert {:ok, sample} =
+             Safety.detect(detection,
+               platform: {:unix, :linux},
+               read_file: read,
+               now: fn -> 1000 end
+             )
+
+    Map.put(sample, :retained_baseline, 0)
   end
 
   test "native available memory uses public memsup data and rejects missing physical metrics" do
