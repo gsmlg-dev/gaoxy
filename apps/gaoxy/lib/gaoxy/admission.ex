@@ -179,9 +179,19 @@ defmodule Gaoxy.Admission do
          mode: :ready,
          drain_deadline: nil,
          leases: %{},
+         lease_monitors: %{},
+         lease_owners: %{},
+         stream_leases: %{},
          cleanups: %{},
+         cleanup_monitors: %{},
          spawns: %{},
+         spawn_workers: %{},
+         spawn_parents: %{},
+         spawn_leases: %{},
          stream_spawns: %{},
+         accounting: Accounting.empty(),
+         terminal_pending: MapSet.new(),
+         terminal_order: :queue.new(),
          update_receipts: %{},
          update_order: :queue.new(),
          update_pending: nil,
@@ -301,20 +311,19 @@ defmodule Gaoxy.Admission do
                   down_seen: false
                 }
 
-                state = %{
+                state =
                   state
-                  | leases: Map.put(state.leases, ref, lease),
-                    spawns: Map.put(state.spawns, token, operation),
-                    stream_spawns:
-                      if(Map.has_key?(lease, :spawn_token),
-                        do: Map.put(state.stream_spawns, token, ref),
-                        else: state.stream_spawns
-                      )
-                }
+                  |> put_lease(ref, lease)
+                  |> put_spawn(token, operation)
+                  |> then(fn state ->
+                    if Map.has_key?(lease, :spawn_token),
+                      do: %{state | stream_spawns: Map.put(state.stream_spawns, token, ref)},
+                      else: state
+                  end)
 
                 case spawn_timer(ref, watchdog, deadline) do
                   {:ok, timer} ->
-                    state = put_in(state.leases[ref].timer, timer)
+                    state = put_lease(state, ref, %{state.leases[ref] | timer: timer})
                     args = if state.budget, do: Budget.arguments(lease, worker), else: []
 
                     commit = fn state, receipt, _late ->
@@ -327,7 +336,7 @@ defmodule Gaoxy.Admission do
                       }
 
                       send(self(), {:activate_spawn, token})
-                      put_in(state.leases[ref], lease)
+                      put_lease(state, ref, lease)
                     end
 
                     case Budget.run(state, :activate, args, deadline, commit) do
@@ -476,10 +485,12 @@ defmodule Gaoxy.Admission do
 
   def handle_call({:end_stream, parent, kind, id, deadline}, {pid, _}, state) do
     if parent_owned?(state, parent, pid) and kind in [:h2_stream, :h3_stream] do
-      case Enum.find(state.leases, fn {_, lease} ->
-             lease.accounting.memberships[kind] == {parent, id}
-           end) do
-        {ref, lease} ->
+      refs = Map.get(state.stream_leases, {kind, {parent, id}}, MapSet.new())
+
+      case Enum.at(refs, 0) do
+        ref when is_reference(ref) ->
+          lease = state.leases[ref]
+
           accounting = %{
             lease.accounting
             | memberships: Map.delete(lease.accounting.memberships, kind)
@@ -494,7 +505,7 @@ defmodule Gaoxy.Admission do
             commit_lease(state, ref, replacement, deadline)
           end
 
-        nil ->
+        _ ->
           {:reply, :ok, state}
       end
     else
@@ -535,9 +546,9 @@ defmodule Gaoxy.Admission do
 
         case state.leases[ref] do
           %{stream_parent: {^parent, ^pid}} = lease ->
-            state = put_in(state.leases[ref], %{lease | stream_resources_terminal: true})
+            state = put_lease(state, ref, %{lease | stream_resources_terminal: true})
             state = remember_update(state, {operation, fingerprint}, :ok)
-            send(self(), :budget_retry_terminals)
+            send(self(), {:settle_lease, ref})
             {:reply, :ok, state}
 
           _ ->
@@ -674,11 +685,9 @@ defmodule Gaoxy.Admission do
         cleanup = Budget.receipt(cleanup, receipt)
         send(service, {:gaoxy_native_reserved, token, receipt})
 
-        sample(%{
-          state
-          | cleanups: Map.put(state.cleanups, token, cleanup),
-            bytes: state.bytes + cleanup.bytes
-        })
+        state
+        |> put_cleanup(token, cleanup)
+        |> sample()
       end
 
       rejected = fn state, reason ->
@@ -716,7 +725,7 @@ defmodule Gaoxy.Admission do
               native_phase: :splitting
           }
 
-          state = put_in(state.cleanups[token], cleanup)
+          state = put_cleanup(state, token, cleanup)
 
           args =
             if state.budget,
@@ -769,11 +778,10 @@ defmodule Gaoxy.Admission do
               {:gaoxy_native_activated, token, cleanup.lease, receipts && receipts.native}
             )
 
-            sample(%{
-              state
-              | cleanups: Map.put(state.cleanups, token, cleanup),
-                leases: Map.put(state.leases, cleanup.lease, lease)
-            })
+            state
+            |> put_cleanup(token, cleanup)
+            |> put_lease(cleanup.lease, lease)
+            |> sample()
           end
 
           rejected = fn state, reason ->
@@ -810,11 +818,9 @@ defmodule Gaoxy.Admission do
           |> Map.put(:native_bytes, native)
           |> Budget.receipt(receipt)
 
-        sample(%{
-          state
-          | cleanups: Map.put(state.cleanups, token, replacement),
-            bytes: state.bytes - current.bytes + replacement.bytes
-        })
+        state
+        |> put_cleanup(token, replacement)
+        |> sample()
       end
 
       reply_mutation(Budget.run(state, :replace, args, deadline, commit))
@@ -878,13 +884,11 @@ defmodule Gaoxy.Admission do
 
                 cleanup = Budget.receipt(cleanup, receipt)
                 if receipt, do: send(state.service, {:gaoxy_cleanup_budget, token, receipt})
-                state = put_in(state.leases[ref].cleanup, token)
 
-                sample(%{
-                  state
-                  | cleanups: Map.put(state.cleanups, token, cleanup),
-                    bytes: state.bytes + bytes
-                })
+                state
+                |> put_lease(ref, %{state.leases[ref] | cleanup: token})
+                |> put_cleanup(token, cleanup)
+                |> sample()
               end
             end
 
@@ -905,7 +909,7 @@ defmodule Gaoxy.Admission do
       when is_pid(service) do
     case state.cleanups[token] do
       nil -> {:reply, {:error, :stale_cleanup}, state}
-      cleanup -> {:reply, :ok, put_in(state.cleanups[token], %{cleanup | receipt: true})}
+      cleanup -> {:reply, :ok, put_cleanup(state, token, %{cleanup | receipt: true})}
     end
   end
 
@@ -1018,8 +1022,7 @@ defmodule Gaoxy.Admission do
         pending = %{operation: operation, bytes: bytes}
         Telemetry.emit(:send_started, %{bytes: bytes}, state.scope, %{operation: operation})
 
-        {:reply, {:ok, operation},
-         %{state | leases: Map.put(state.leases, ref, %{lease | send: pending})}}
+        {:reply, {:ok, operation}, put_lease(state, ref, %{lease | send: pending})}
 
       _ ->
         {:reply, {:error, :stale_or_pending_send}, state}
@@ -1049,7 +1052,7 @@ defmodule Gaoxy.Admission do
             end
 
           Telemetry.emit(:send_started, %{bytes: bytes}, state.scope, %{operation: operation})
-          {:reply, :ok, %{state | leases: Map.put(state.leases, ref, lease)}}
+          {:reply, :ok, put_lease(state, ref, lease)}
         end
 
       _ ->
@@ -1077,7 +1080,7 @@ defmodule Gaoxy.Admission do
             %{lease | send: nil}
           end
 
-        {:reply, :ok, %{state | leases: Map.put(state.leases, ref, lease)}}
+        {:reply, :ok, put_lease(state, ref, lease)}
 
       _ ->
         {:reply, {:error, :stale_operation}, state}
@@ -1095,7 +1098,7 @@ defmodule Gaoxy.Admission do
   end
 
   def handle_call(:status, _from, state) do
-    accounting = Accounting.totals(state.leases, state.cleanups)
+    accounting = state.accounting
 
     {:reply,
      %{
@@ -1149,7 +1152,7 @@ defmodule Gaoxy.Admission do
 
           GenServer.reply(operation.from, {:ok, operation.worker, operation.lease})
           running = %{operation | phase: :running, from: nil, activation: nil}
-          {:noreply, put_in(state.spawns[token], running)}
+          {:noreply, put_spawn(state, token, running)}
         end
 
       _ ->
@@ -1158,18 +1161,19 @@ defmodule Gaoxy.Admission do
   end
 
   def handle_info({:EXIT, pid, reason}, state) do
-    case Enum.find(state.spawns, fn {_, operation} -> operation.worker == pid end) do
-      {token, operation} ->
-        state = put_in(state.spawns[token], %{operation | exit_seen: true})
+    case state.spawn_workers[pid] do
+      token when is_reference(token) ->
+        operation = state.spawns[token]
+        state = put_spawn(state, token, %{operation | exit_seen: true})
         {:noreply, settle_spawn(state, token)}
 
       nil ->
-        refs = for {ref, lease} <- state.leases, lease.pid == pid, do: ref
+        refs = Map.get(state.lease_owners, pid, MapSet.new())
 
-        if state.budget && refs != [] do
+        if state.budget && MapSet.size(refs) > 0 do
           state =
             Enum.reduce(refs, state, fn ref, state ->
-              put_in(state.leases[ref].exit_seen, true)
+              put_lease(state, ref, %{state.leases[ref] | exit_seen: true})
             end)
 
           {:noreply, Enum.reduce(refs, state, &settle_lease(&2, &1))}
@@ -1189,7 +1193,7 @@ defmodule Gaoxy.Admission do
 
         send_outcome(state, lease.send, {:unknown, :watchdog_timeout})
         Process.exit(pid, :kill)
-        {:noreply, %{state | leases: Map.put(state.leases, ref, %{lease | send: nil})}}
+        {:noreply, put_lease(state, ref, %{lease | send: nil})}
 
       _ ->
         {:noreply, state}
@@ -1197,40 +1201,38 @@ defmodule Gaoxy.Admission do
   end
 
   def handle_info({:DOWN, monitor, :process, pid, reason}, state) do
-    case Enum.find(state.leases, fn {_, lease} ->
-           lease.monitor == monitor and lease.pid == pid
-         end) do
-      {ref, lease} ->
+    ref = state.lease_monitors[monitor]
+
+    case state.leases[ref] do
+      %{monitor: ^monitor, pid: ^pid} = lease ->
         cancel(lease)
         send_outcome(state, lease.send, {:unknown, :owner_exit})
 
         state = kill_owned_children(state, ref, lease.pid)
 
-        case Enum.find(state.spawns, fn {_, operation} -> operation.lease == ref end) do
-          {token, operation} ->
-            state = put_in(state.leases[ref], %{lease | timer: nil, send: nil})
-            state = put_in(state.spawns[token], %{operation | down_seen: true})
+        case state.spawn_leases[ref] do
+          token when is_reference(token) ->
+            operation = state.spawns[token]
+            state = put_lease(state, ref, %{lease | timer: nil, send: nil})
+            state = put_spawn(state, token, %{operation | down_seen: true})
             {:noreply, settle_spawn(state, token)}
 
           nil ->
-            state =
-              put_in(
-                state.leases[ref],
-                Map.merge(lease, %{down_seen: true, timer: nil, send: nil})
-              )
+            state = put_lease(state, ref, %{lease | down_seen: true, timer: nil, send: nil})
 
             {:noreply, settle_lease(state, ref)}
         end
 
-      nil ->
-        case Enum.find(state.cleanups, fn {_, cleanup} -> cleanup.monitor == monitor end) do
-          {token, cleanup} ->
-            state =
-              put_in(state.cleanups[token], %{cleanup | down_seen: true, down_reason: reason})
+      _ ->
+        token = state.cleanup_monitors[monitor]
+
+        case state.cleanups[token] do
+          %{monitor: ^monitor} = cleanup ->
+            state = put_cleanup(state, token, %{cleanup | down_seen: true, down_reason: reason})
 
             {:noreply, settle_cleanup(state, token)}
 
-          nil ->
+          _ ->
             {:noreply, state}
         end
     end
@@ -1258,6 +1260,8 @@ defmodule Gaoxy.Admission do
         {:noreply, state}
     end
   end
+
+  def handle_info({:settle_lease, ref}, state), do: {:noreply, settle_lease(state, ref)}
 
   def handle_info(:budget_retry_terminals, state), do: {:noreply, settle_terminals(state)}
 
@@ -1313,16 +1317,14 @@ defmodule Gaoxy.Admission do
     operation = state.spawns[token]
     Process.exit(operation.worker, :kill)
     if operation.from, do: GenServer.reply(operation.from, {:error, reason})
-    put_in(state.spawns[token], %{operation | from: nil, activation: nil, phase: :cancelled})
+    put_spawn(state, token, %{operation | from: nil, activation: nil, phase: :cancelled})
   end
 
   defp kill_owned_children(state, parent_lease, owner) do
-    Enum.reduce(state.spawns, state, fn
-      {token, %{parent_lease: ^parent_lease, owner: ^owner}}, state ->
-        cancel_operation(state, token, :stale_generation)
-
-      _, state ->
-        state
+    state.spawn_parents
+    |> Map.get({parent_lease, owner}, MapSet.new())
+    |> Enum.reduce(state, fn token, state ->
+      cancel_operation(state, token, :stale_generation)
     end)
   end
 
@@ -1339,7 +1341,7 @@ defmodule Gaoxy.Admission do
           (stream_membership?(lease.accounting) or not lease.stream_resources_terminal)
 
       commit = fn state, receipt, _ ->
-        state = %{state | spawns: Map.delete(state.spawns, token)}
+        state = delete_spawn(state, token)
 
         if retain? do
           lease = Budget.receipt(state.leases[operation.lease], receipt)
@@ -1364,8 +1366,8 @@ defmodule Gaoxy.Admission do
               exit_seen: false
           }
 
-          send(self(), :budget_retry_terminals)
-          put_in(state.leases[operation.lease], lease)
+          send(self(), {:settle_lease, operation.lease})
+          put_lease(state, operation.lease, lease)
         else
           remove_lease(state, operation.lease)
         end
@@ -1383,7 +1385,7 @@ defmodule Gaoxy.Admission do
             ),
           else: Budget.release(state, lease, commit)
 
-      terminal_result(result)
+      terminal_result(result, {:spawn, token})
     else
       state
     end
@@ -1514,11 +1516,9 @@ defmodule Gaoxy.Admission do
               do: Map.drop(lease, [:accounting, :kind, :budget_owner, :down_seen, :exit_seen]),
               else: lease
 
-          sample(%{
-            state
-            | leases: Map.put(state.leases, ref, lease),
-              bytes: state.bytes + lease.bytes
-          })
+          state
+          |> put_lease(ref, lease)
+          |> sample()
         end
       end
 
@@ -1589,11 +1589,9 @@ defmodule Gaoxy.Admission do
 
       replacement = replacement |> Budget.receipt(receipt) |> after_commit.()
 
-      sample(%{
-        state
-        | leases: Map.put(state.leases, ref, replacement),
-          bytes: state.bytes - current.bytes + replacement.bytes
-      })
+      state
+      |> put_lease(ref, replacement)
+      |> sample()
     end
 
     remember_rejection = fn state, reason ->
@@ -1674,7 +1672,9 @@ defmodule Gaoxy.Admission do
           state
       end
 
-    sample(%{state | leases: Map.delete(state.leases, ref), bytes: state.bytes - lease.bytes})
+    state
+    |> delete_lease(ref)
+    |> sample()
   end
 
   defp settle_lease(state, ref) do
@@ -1684,11 +1684,11 @@ defmodule Gaoxy.Admission do
       is_nil(lease) ->
         state
 
-      Enum.any?(state.spawns, fn {_, op} -> op.lease == ref end) ->
+      Map.has_key?(state.spawn_leases, ref) ->
         state
 
       lease.down_seen and (is_nil(state.budget) or lease.exit_seen) ->
-        terminal_result(release_lease(state, ref))
+        terminal_result(release_lease(state, ref), {:lease, ref})
 
       Map.get(lease, :kind) == :stream_retention and lease.stream_resources_terminal ->
         settle_stream_resources(state, ref)
@@ -1703,7 +1703,7 @@ defmodule Gaoxy.Admission do
 
     cond do
       not stream_membership?(lease.accounting) ->
-        terminal_result(release_lease(state, ref))
+        terminal_result(release_lease(state, ref), {:lease, ref})
 
       lease.bytes == 0 ->
         state
@@ -1723,15 +1723,14 @@ defmodule Gaoxy.Admission do
           {:ok, replacement} = Accounting.replace(current, accounting)
           replacement = Budget.receipt(replacement, receipt)
 
-          sample(%{
-            state
-            | leases: Map.put(state.leases, ref, replacement),
-              bytes: state.bytes - current.bytes
-          })
+          state
+          |> put_lease(ref, replacement)
+          |> sample()
         end
 
         terminal_result(
-          Budget.run(state, :replace, Budget.arguments(lease, accounting), nil, commit)
+          Budget.run(state, :replace, Budget.arguments(lease, accounting), nil, commit),
+          {:lease, ref}
         )
     end
   end
@@ -1751,46 +1750,88 @@ defmodule Gaoxy.Admission do
           state =
             case state.leases[cleanup.lease] do
               nil -> state
-              lease -> put_in(state.leases[cleanup.lease], %{lease | cleanup: nil})
+              lease -> put_lease(state, cleanup.lease, %{lease | cleanup: nil})
             end
 
-          sample(%{
-            state
-            | cleanups: Map.delete(state.cleanups, token),
-              bytes: state.bytes - cleanup.bytes,
-              mode:
-                if(cleanup.receipt and cleanup.down_reason == :normal,
-                  do: state.mode,
-                  else: :failed
-                )
-          })
+          state =
+            if cleanup.receipt and cleanup.down_reason == :normal,
+              do: state,
+              else: %{state | mode: :failed}
+
+          state
+          |> delete_cleanup(token)
+          |> sample()
         end
 
-        terminal_result(Budget.release(state, cleanup, commit))
+        terminal_result(Budget.release(state, cleanup, commit), {:cleanup, token})
     end
   end
 
   defp settle_terminals(state) do
-    state = Enum.reduce(Map.keys(state.spawns), state, &settle_spawn(&2, &1))
-    state = Enum.reduce(Map.keys(state.leases), state, &settle_lease(&2, &1))
-    Enum.reduce(Map.keys(state.cleanups), state, &settle_cleanup(&2, &1))
+    case :queue.out(state.terminal_order) do
+      {:empty, _} ->
+        %{state | terminal_retry: nil}
+
+      {{:value, terminal}, order} ->
+        state = %{state | terminal_order: order, terminal_retry: nil}
+
+        state =
+          if MapSet.member?(state.terminal_pending, terminal) do
+            state
+            |> clear_terminal(terminal)
+            |> settle_terminal(terminal)
+          else
+            state
+          end
+
+        if not :queue.is_empty(state.terminal_order) and not budget_pending?(state) and
+             is_nil(state.terminal_retry),
+           do: send(self(), :budget_retry_terminals)
+
+        state
+    end
   end
 
-  defp terminal_result({:ok, state}), do: state
+  defp settle_terminal(state, {:spawn, token}), do: settle_spawn(state, token)
+  defp settle_terminal(state, {:lease, ref}), do: settle_lease(state, ref)
+  defp settle_terminal(state, {:cleanup, token}), do: settle_cleanup(state, token)
 
-  # One sweep settles every terminal entry, so one outstanding retry is enough
-  # however many entries are waiting on the pending budget operation.
-  # Only that delayed retry clears the marker; sweeps requested for other reasons
-  # run in between without starting a second retry chain.
-  defp terminal_result({:error, :budget_pending, %{terminal_retry: nil} = state}) do
-    ref = make_ref()
-    Process.send_after(self(), {:budget_retry_terminals, ref}, 10)
-    %{state | terminal_retry: ref}
+  defp budget_pending?(%{budget: %{pending: pending}}), do: not is_nil(pending)
+  defp budget_pending?(_), do: false
+
+  defp terminal_result({:ok, state}, terminal), do: clear_terminal(state, terminal)
+
+  # Retry only terminal rows that observed a pending budget operation. One
+  # outstanding retry is enough however many rows wait on that operation.
+  defp terminal_result({:error, :budget_pending, state}, terminal) do
+    state = enqueue_terminal(state, terminal)
+
+    if state.terminal_retry do
+      state
+    else
+      ref = make_ref()
+      Process.send_after(self(), {:budget_retry_terminals, ref}, 10)
+      %{state | terminal_retry: ref}
+    end
   end
 
-  defp terminal_result({:error, :budget_pending, state}), do: state
+  defp terminal_result({:error, _, state}, terminal), do: clear_terminal(state, terminal)
 
-  defp terminal_result({:error, _, state}), do: state
+  defp clear_terminal(state, terminal),
+    do: %{state | terminal_pending: MapSet.delete(state.terminal_pending, terminal)}
+
+  defp enqueue_terminal(state, terminal) do
+    if MapSet.member?(state.terminal_pending, terminal) do
+      state
+    else
+      %{
+        state
+        | terminal_pending: MapSet.put(state.terminal_pending, terminal),
+          terminal_order: :queue.in(terminal, state.terminal_order)
+      }
+    end
+  end
+
   defp reply_mutation({:ok, state}), do: {:reply, :ok, state}
   defp reply_mutation({:error, reason, state}), do: reject(state, reason)
 
@@ -1805,6 +1846,212 @@ defmodule Gaoxy.Admission do
 
   defp cancel(%{timer: nil}), do: :ok
   defp cancel(%{timer: timer}), do: Process.cancel_timer(timer)
+
+  defp put_lease(state, ref, lease) do
+    previous = state.leases[ref]
+    state = if previous, do: unindex_lease(state, ref, previous), else: state
+
+    accounting =
+      if previous,
+        do: Accounting.replace_total(state.accounting, previous, lease),
+        else: Accounting.add(state.accounting, lease)
+
+    state = %{
+      state
+      | leases: Map.put(state.leases, ref, lease),
+        accounting: accounting,
+        bytes: state.bytes - row_bytes(previous) + lease.bytes
+    }
+
+    index_lease(state, ref, lease)
+  end
+
+  defp delete_lease(state, ref) do
+    case state.leases[ref] do
+      nil ->
+        state
+
+      lease ->
+        state = unindex_lease(state, ref, lease)
+
+        %{
+          state
+          | leases: Map.delete(state.leases, ref),
+            accounting: Accounting.remove(state.accounting, lease),
+            bytes: state.bytes - lease.bytes,
+            terminal_pending: MapSet.delete(state.terminal_pending, {:lease, ref})
+        }
+    end
+  end
+
+  defp index_lease(state, ref, lease) do
+    state = %{
+      state
+      | lease_monitors: put_single_index(state.lease_monitors, lease.monitor, ref),
+        lease_owners: put_set_index(state.lease_owners, lease.pid, ref)
+    }
+
+    Enum.reduce(stream_memberships(lease), state, fn membership, state ->
+      %{state | stream_leases: put_set_index(state.stream_leases, membership, ref)}
+    end)
+  end
+
+  defp unindex_lease(state, ref, lease) do
+    state = %{
+      state
+      | lease_monitors: delete_single_index(state.lease_monitors, lease.monitor, ref),
+        lease_owners: delete_set_index(state.lease_owners, lease.pid, ref)
+    }
+
+    Enum.reduce(stream_memberships(lease), state, fn membership, state ->
+      %{state | stream_leases: delete_set_index(state.stream_leases, membership, ref)}
+    end)
+  end
+
+  defp stream_memberships(%{accounting: %{memberships: memberships}}) do
+    Enum.flat_map([:h2_stream, :h3_stream], fn kind ->
+      case Map.fetch(memberships, kind) do
+        {:ok, id} -> [{kind, id}]
+        :error -> []
+      end
+    end)
+  end
+
+  defp stream_memberships(_), do: []
+
+  defp put_cleanup(state, token, cleanup) do
+    previous = state.cleanups[token]
+    state = if previous, do: unindex_cleanup(state, token, previous), else: state
+
+    accounting =
+      if previous,
+        do: Accounting.replace_total(state.accounting, previous, cleanup),
+        else: Accounting.add(state.accounting, cleanup)
+
+    state = %{
+      state
+      | cleanups: Map.put(state.cleanups, token, cleanup),
+        accounting: accounting,
+        bytes: state.bytes - row_bytes(previous) + cleanup.bytes
+    }
+
+    index_cleanup(state, token, cleanup)
+  end
+
+  defp delete_cleanup(state, token) do
+    case state.cleanups[token] do
+      nil ->
+        state
+
+      cleanup ->
+        state = unindex_cleanup(state, token, cleanup)
+
+        %{
+          state
+          | cleanups: Map.delete(state.cleanups, token),
+            accounting: Accounting.remove(state.accounting, cleanup),
+            bytes: state.bytes - cleanup.bytes,
+            terminal_pending: MapSet.delete(state.terminal_pending, {:cleanup, token})
+        }
+    end
+  end
+
+  defp index_cleanup(state, token, cleanup) do
+    %{
+      state
+      | cleanup_monitors: put_single_index(state.cleanup_monitors, cleanup.monitor, token)
+    }
+  end
+
+  defp unindex_cleanup(state, token, cleanup) do
+    %{
+      state
+      | cleanup_monitors: delete_single_index(state.cleanup_monitors, cleanup.monitor, token)
+    }
+  end
+
+  defp put_spawn(state, token, operation) do
+    state =
+      case state.spawns[token] do
+        nil -> state
+        previous -> unindex_spawn(state, token, previous)
+      end
+
+    state = %{state | spawns: Map.put(state.spawns, token, operation)}
+    index_spawn(state, token, operation)
+  end
+
+  defp delete_spawn(state, token) do
+    case state.spawns[token] do
+      nil ->
+        state
+
+      operation ->
+        state = unindex_spawn(state, token, operation)
+
+        %{
+          state
+          | spawns: Map.delete(state.spawns, token),
+            terminal_pending: MapSet.delete(state.terminal_pending, {:spawn, token})
+        }
+    end
+  end
+
+  defp index_spawn(state, token, operation) do
+    %{
+      state
+      | spawn_workers: put_single_index(state.spawn_workers, operation.worker, token),
+        spawn_parents:
+          put_set_index(
+            state.spawn_parents,
+            {operation.parent_lease, operation.owner},
+            token
+          ),
+        spawn_leases: put_single_index(state.spawn_leases, operation.lease, token)
+    }
+  end
+
+  defp unindex_spawn(state, token, operation) do
+    %{
+      state
+      | spawn_workers: delete_single_index(state.spawn_workers, operation.worker, token),
+        spawn_parents:
+          delete_set_index(
+            state.spawn_parents,
+            {operation.parent_lease, operation.owner},
+            token
+          ),
+        spawn_leases: delete_single_index(state.spawn_leases, operation.lease, token)
+    }
+  end
+
+  defp put_single_index(index, key, value) do
+    if is_nil(key), do: index, else: Map.put(index, key, value)
+  end
+
+  defp delete_single_index(index, key, value) do
+    if is_nil(key) or index[key] != value, do: index, else: Map.delete(index, key)
+  end
+
+  defp put_set_index(index, key, value) do
+    if is_nil(key),
+      do: index,
+      else: Map.update(index, key, MapSet.new([value]), &MapSet.put(&1, value))
+  end
+
+  defp delete_set_index(index, key, value) do
+    case index[key] do
+      nil ->
+        index
+
+      values ->
+        values = MapSet.delete(values, value)
+        if MapSet.size(values) == 0, do: Map.delete(index, key), else: Map.put(index, key, values)
+    end
+  end
+
+  defp row_bytes(nil), do: 0
+  defp row_bytes(row), do: row.bytes
 
   defp reject(state, reason) do
     Telemetry.emit(:admission_rejected, %{count: 1}, state.scope, %{reason: reason})
@@ -1828,9 +2075,8 @@ defmodule Gaoxy.Admission do
 
   defp validate_accounting(state, lease, replacement) do
     with :ok <-
-           Accounting.validate(
-             state.leases,
-             state.cleanups,
+           Accounting.validate_total(
+             state.accounting,
              lease,
              replacement,
              if(state.budget, do: 9_223_372_036_854_775_807, else: state.limits.max_bytes)
@@ -1838,11 +2084,10 @@ defmodule Gaoxy.Admission do
          do: {:ok, replacement}
   end
 
-  defp transport_bytes(state),
-    do: Accounting.totals(state.leases, state.cleanups).transport_bytes
+  defp transport_bytes(state), do: state.accounting.transport_bytes
 
   defp sample(state) do
-    accounting = Accounting.totals(state.leases, state.cleanups)
+    accounting = state.accounting
 
     state = %{
       state
