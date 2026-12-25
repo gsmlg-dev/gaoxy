@@ -1218,7 +1218,9 @@ defmodule Gaoxy.Admission do
             {:noreply, settle_spawn(state, token)}
 
           nil ->
-            state = put_lease(state, ref, %{lease | down_seen: true, timer: nil, send: nil})
+            # Legacy local leases omit :down_seen until their owner exits.
+            lease = Map.merge(lease, %{down_seen: true, timer: nil, send: nil})
+            state = put_lease(state, ref, lease)
 
             {:noreply, settle_lease(state, ref)}
         end
@@ -1801,9 +1803,15 @@ defmodule Gaoxy.Admission do
 
   defp terminal_result({:ok, state}, terminal), do: clear_terminal(state, terminal)
 
-  # Retry only terminal rows that observed a pending budget operation. One
-  # outstanding retry is enough however many rows wait on that operation.
-  defp terminal_result({:error, :budget_pending, state}, terminal) do
+  # Reconciliation wakes the queue after resolving the original operation.
+  # A late commit removes the row, while an expired release still needs a retry.
+  defp terminal_result({:error, reason, state}, terminal)
+       when reason in [:budget_timeout, :budget_unavailable],
+       do: enqueue_terminal(state, terminal)
+
+  # Share one delayed retry across blocked rows and synchronously expired attempts.
+  defp terminal_result({:error, reason, state}, terminal)
+       when reason in [:budget_pending, :deadline_exceeded] do
     state = enqueue_terminal(state, terminal)
 
     if state.terminal_retry do
