@@ -22,15 +22,33 @@ defmodule Gaoxy.WebSocketAccountingTest do
   test "transport replacement validates the shared finite capacity including cleanups" do
     leases = %{one: %{bytes: 20}, two: %{bytes: 5, transport_bytes: 5, websocket_bytes: 0}}
     cleanups = %{guardian: %{bytes: 10}}
-    assert %{transport_bytes: 35, websocket_bytes: 0} = Accounting.totals(leases, cleanups)
+    totals = Accounting.totals(leases, cleanups)
+    assert %{transport_bytes: 35, websocket_bytes: 0} = totals
     old = leases.two
+
+    incremental =
+      Accounting.empty()
+      |> Accounting.add(leases.one)
+      |> Accounting.add(old)
+      |> Accounting.add(cleanups.guardian)
+
+    assert incremental == totals
 
     assert {:ok, retained} =
              Accounting.replace(old, %{transport_bytes: 70, websocket_bytes: 2_000_000})
 
     assert :ok = Accounting.validate(leases, cleanups, old, retained, 100)
+    assert :ok = Accounting.validate_total(totals, old, retained, 100)
+    replaced = Accounting.replace_total(totals, old, retained)
+    updated_leases = Map.put(leases, :two, retained)
+    assert replaced == Accounting.totals(updated_leases, cleanups)
+
+    assert Accounting.remove(replaced, cleanups.guardian) ==
+             Accounting.totals(updated_leases, %{})
+
     assert {:ok, excess} = Accounting.replace(retained, 71)
     assert {:error, :byte_limit} = Accounting.validate(leases, cleanups, old, excess, 100)
+    assert {:error, :byte_limit} = Accounting.validate_total(totals, old, excess, 100)
   end
 
   test "invalid and partially classified retention cannot enter the ledger" do

@@ -1989,25 +1989,53 @@ defmodule Gaoxy.ResourceBudget.AdmissionTest do
     assert %{connections: 1, leases: 2} = snapshot(b)
   end
 
+  defp lease_holder(g) do
+    test = self()
+
+    pid =
+      spawn(fn ->
+        send(test, {:acquired, self(), Admission.acquire(g, 10)})
+
+        receive do
+          :stop -> :ok
+        end
+      end)
+
+    assert_receive {:acquired, ^pid, {:ok, _}}, 1_000
+    pid
+  end
+
+  test "a timed-out release retries after reconciliation confirms expiry" do
+    {server, _} = b = budget()
+    g = gate(b, %{max_active: 1})
+    holder = lease_holder(g)
+    assert {:ok, client} = Admission.budget_client(g)
+    assert {:ok, %{next_operation: release}} = ResourceBudget.allocations(client)
+
+    :erlang.trace(g, true, [:receive])
+    :ok = :sys.suspend(server)
+
+    try do
+      stop_native(holder, :normal)
+      # Keep the authority suspended until the release itself has timed out.
+      assert_receive {:trace, ^g, :receive, :budget_reconcile}, 1_000
+      assert %{active: 1, usage: 10} = Admission.status(g)
+    after
+      :ok = :sys.resume(server)
+      :erlang.trace(g, false, [:receive])
+    end
+
+    assert {:error, :deadline_exceeded} = ResourceBudget.operation_status(client, release)
+    eventually(fn -> Admission.status(g).active == 0 end)
+    assert %{usage: 0, leases: 0} = snapshot(b)
+    assert {:ok, _} = Admission.acquire(g, 10)
+  end
+
   test "terminal retries stay single-flight while a budget operation is pending" do
     {server, _} = b = budget()
     g = gate(b)
     test = self()
-
-    holders =
-      for _ <- 1..5 do
-        pid =
-          spawn(fn ->
-            send(test, {:acquired, self(), Admission.acquire(g, 10)})
-
-            receive do
-              :stop -> :ok
-            end
-          end)
-
-        assert_receive {:acquired, ^pid, {:ok, _}}, 1_000
-        pid
-      end
+    holders = for _ <- 1..5, do: lease_holder(g)
 
     hold_native_commit(server)
     spawn(fn -> send(test, {:stalled, Admission.acquire(g, 10)}) end)
