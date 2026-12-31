@@ -11,6 +11,12 @@ defmodule Gaoxy.HTTP.ResourceBudgetH1Test do
       send(owner, {:budget_h1, self(), exchange.request.path})
 
       receive do
+        {:fixed, body} ->
+          case Response.send_resp(exchange, 200, [], body) do
+            {:error, reason} -> {:error, reason, exchange}
+            result -> result
+          end
+
         {:file, path} ->
           case Response.send_file(exchange, 200, [], path, 3, 8_193) do
             {:error, reason} -> {:error, reason, exchange}
@@ -41,6 +47,19 @@ defmodule Gaoxy.HTTP.ResourceBudgetH1Test do
     tmp_dir: directory
   } do
     {server, socket, worker, path, body} = file_request(directory)
+    assert_funded_writes(server, socket, worker, {:file, path}, body)
+  end
+
+  test "fixed H1 responses reuse funded credit between successive body sends" do
+    server = server(http_limits: %{request_timeout: @timeout, max_read_chunk: 4_096})
+    socket = connect(server)
+    request(socket, "/fixed")
+    assert_receive {:budget_h1, worker, "/fixed"}, @timeout
+    body = :binary.copy("abcd", 2_048) <> "!"
+    assert_funded_writes(server, socket, worker, {:fixed, body}, body)
+  end
+
+  defp assert_funded_writes(server, socket, worker, command, body) do
     handler = make_ref()
     authority = GenServer.whereis(ResourceBudget.server())
     count = :atomics.new(1, [])
@@ -66,7 +85,7 @@ defmodule Gaoxy.HTTP.ResourceBudgetH1Test do
       )
 
     try do
-      send(worker, {:file, path})
+      send(worker, command)
       assert response(socket) == {200, body}
       assert :atomics.get(count, 1) == 2
     after

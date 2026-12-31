@@ -571,9 +571,9 @@ defmodule Gaoxy.HTTP.Exchange do
     end
   end
 
-  # Funded file writes do not request a new budget. Give the gate and the
+  # Funded writes do not request a new budget. Give the gate and the
   # socket one shared, finite write deadline, bounded by the request lifetime.
-  defp send_context(%{body_window: %{kind: :file}} = exchange) do
+  defp send_context(%{body_window: %{kind: :write}} = exchange) do
     deadline = min(exchange.deadline, Gaoxy.Lifecycle.deadline(exchange.limits.write_timeout))
     {%{exchange | deadline: deadline}, deadline}
   end
@@ -830,17 +830,20 @@ defmodule Gaoxy.HTTP.Exchange do
   defp discard_read_credit(exchange),
     do: {:ok, %{exchange | funding: Map.delete(exchange.funding, :read_receipt)}}
 
-  # H1 has just settled the response head. Its remaining temporary credit
-  # covers one synchronous pread and the send of those same bytes. Keep
-  # the retained baseline unchanged and the window local to the file loop.
+  # H1 just settled the response head. Its temporary credit can cover
+  # one write chunk, including a pread of those same bytes for send_file.
+  # Keep the window inside the synchronous loop and out of later callbacks.
   @doc false
-  def file_window(%{transport: nil, body_window: nil, funding: %{total: total}} = exchange) do
+  def write_window(%{transport: nil, body_window: nil, funding: %{total: total}} = exchange) do
     if retained_bytes(exchange) + exchange.limits.max_write_chunk <= total,
-      do: put_body_window(exchange, total, :file),
+      do: put_body_window(exchange, total, :write),
       else: exchange
   end
 
-  def file_window(exchange), do: exchange
+  def write_window(exchange), do: exchange
+
+  @doc false
+  def file_window(exchange), do: write_window(exchange)
 
   defp put_body_window(exchange, ceiling, kind) do
     window = %{

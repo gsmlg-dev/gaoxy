@@ -10,7 +10,8 @@ defmodule Gaoxy.HTTP.MixedConnectionLifecycleTest do
 
     def call(exchange, owner) do
       send(owner, {:request, exchange.request.path, exchange.deadline})
-      Gaoxy.HTTP.Response.send_resp(exchange, 200, [], "ok")
+      body = if exchange.request.path == "/empty", do: ["", [], [""]], else: "ok"
+      Gaoxy.HTTP.Response.send_resp(exchange, 200, [], body)
     end
   end
 
@@ -61,6 +62,57 @@ defmodule Gaoxy.HTTP.MixedConnectionLifecycleTest do
     assert Process.read_timer(selected.header_timer) <= 3_000
     assert Process.read_timer(first.detector_timer) == false
     assert %{active: 1} = Admission.status(selected.gate)
+  end
+
+  test "H1 charges the first header delivery once and accounts for subsequent fragments" do
+    {socket, context, _} = context()
+    assert {:continue, state} = Connection.handle_connection(socket, context)
+    work = observe_gate(state.gate, :work)
+    line = "GET / HTTP/1.1\r\n"
+    host = "Host: localhost\r\n"
+
+    assert {:continue, first} = Connection.handle_data(line, socket, state)
+    assert_received {^work, %{retained_bytes: initial}}
+    assert initial == byte_size(line)
+    refute_received {^work, _}
+
+    assert {:continue, next} = Connection.handle_data(host, socket, first)
+    assert_received {^work, %{retained_bytes: total}}
+    assert total == byte_size(line) + byte_size(host)
+    refute_received {^work, _}
+    refute_received {:request, _, _}
+
+    assert {:continue, idle} = Connection.handle_data("\r\n", socket, next)
+    assert_received {:request, "/", _}
+    assert %{retained_bytes: 0} = Admission.status(idle.gate)
+  end
+
+  test "H1 empty response iodata starts only the header send" do
+    {socket, context, client} = context()
+    assert {:continue, state} = Connection.handle_connection(socket, context)
+    started = observe_gate(state.gate, :send_started)
+    request = "PUT /empty HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n"
+
+    assert {:continue, idle} = Connection.handle_data(request, socket, state)
+    assert_received {^started, %{bytes: size}}
+    assert size > 0
+    refute_received {^started, _}
+    assert {:ok, head} = :gen_tcp.recv(client, size, 1_000)
+    assert head =~ "HTTP/1.1 200 "
+    assert head =~ "\r\ncontent-length: 0\r\n"
+    assert %{retained_bytes: 0} = Admission.status(idle.gate)
+  end
+
+  defp observe_gate(gate, event) do
+    id = make_ref()
+    :ok = :telemetry.attach(id, [:gaoxy, event], &__MODULE__.record_gate/4, {gate, self(), id})
+    on_exit(fn -> :telemetry.detach(id) end)
+    id
+  end
+
+  # The gate emits synchronously before replying to Connection.handle_data/3.
+  def record_gate(_, measurements, _, {gate, owner, id}) do
+    if self() == gate, do: send(owner, {id, measurements})
   end
 
   test "H2 selection replays the whole preface and SETTINGS on the original lease" do

@@ -14,7 +14,7 @@ defmodule Gaoxy.HTTP.HTTP1.Response do
 
     with {:ok, headers} <- prepare_headers(exchange, status, headers, {:length, length}),
          :ok <- send_head(exchange, status, headers),
-         :ok <- maybe_send_body(exchange, body, omit) do
+         :ok <- maybe_send_body(exchange, body, omit or length == 0) do
       {:ok, %{exchange | response: :sent, close: close?(exchange, headers)}}
     end
   end
@@ -406,7 +406,9 @@ defmodule Gaoxy.HTTP.HTTP1.Response do
         status in [204, 205, 304]
 
   defp maybe_send_body(_, _, true), do: :ok
-  defp maybe_send_body(exchange, body, false), do: Exchange.send_bytes(exchange, body)
+
+  defp maybe_send_body(exchange, body, false),
+    do: Exchange.send_bytes(Exchange.write_window(exchange), body)
 
   defp file_chunks(_, _, _, 0, _), do: :ok
   defp file_chunks(_, _, _, _, true), do: :ok
@@ -415,7 +417,7 @@ defmodule Gaoxy.HTTP.HTTP1.Response do
     {:ok, file} = :file.open(filename, [:read, :binary, :raw])
 
     try do
-      file_loop(Exchange.file_window(exchange), file, offset, length)
+      file_loop(Exchange.write_window(exchange), file, offset, length)
     after
       :file.close(file)
     end

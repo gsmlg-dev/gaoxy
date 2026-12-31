@@ -2031,6 +2031,72 @@ defmodule Gaoxy.ResourceBudget.AdmissionTest do
     assert {:ok, _} = Admission.acquire(g, 10)
   end
 
+  test "an unused late reservation is refunded even if its first release expires" do
+    {server, _} = b = budget()
+    g = gate(b, %{max_active: 1})
+    {:ok, client} = Admission.budget_client(g)
+    authority = GenServer.whereis(server)
+    observer = self()
+    barrier = make_ref()
+
+    hold = fn ->
+      send(observer, {barrier, self()})
+
+      receive do
+        ^barrier -> :ok
+      after
+        1_000 -> :ok
+      end
+    end
+
+    # Crossing the soft limit emits an event after commit but before reply.
+    # The gate's first work sample then holds it between reconciliation and
+    # release of the reservation it never handed to the caller.
+    :ok =
+      :telemetry.attach_many(
+        barrier,
+        [[:gaoxy, :resource_budget_state], [:gaoxy, :work]],
+        fn
+          [:gaoxy, :resource_budget_state], _, %{state: :warning}, _ when self() == authority ->
+            hold.()
+
+          [:gaoxy, :work], %{active: 0}, _, _ when self() == g ->
+            hold.()
+
+          _, _, _, _ ->
+            :ok
+        end,
+        nil
+      )
+
+    try do
+      assert {:error, :budget_timeout} = Admission.acquire(g, 110)
+      assert_receive {^barrier, ^authority}, 1_000
+      send(authority, barrier)
+      assert_receive {^barrier, ^g}, 1_000
+    after
+      :telemetry.detach(barrier)
+    end
+
+    assert %{usage: 110, leases: 1} = snapshot(b)
+    assert {:ok, %{next_operation: release}} = ResourceBudget.allocations(client)
+    :erlang.trace(g, true, [:receive])
+    :ok = :sys.suspend(server)
+
+    try do
+      send(g, barrier)
+      assert_receive {:trace, ^g, :receive, :budget_reconcile}, 1_000
+    after
+      :ok = :sys.resume(server)
+      :erlang.trace(g, false, [:receive])
+    end
+
+    assert {:error, :deadline_exceeded} = ResourceBudget.operation_status(client, release)
+    eventually(fn -> snapshot(b).usage == 0 end)
+    assert %{leases: 0} = snapshot(b)
+    assert {:ok, _} = Admission.acquire(g, 10)
+  end
+
   test "terminal retries stay single-flight while a budget operation is pending" do
     {server, _} = b = budget()
     g = gate(b)

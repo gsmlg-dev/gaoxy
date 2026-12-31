@@ -255,7 +255,6 @@ defmodule Gaoxy.HTTP.Connection do
 
     header_deadline = first + state.limits.header_timeout
     state = %{state | first_input: nil}
-    token = make_ref()
 
     if Lifecycle.remaining(header_deadline) == 0 do
       Diagnostics.failure(:headers, :header_timeout)
@@ -263,16 +262,9 @@ defmodule Gaoxy.HTTP.Connection do
     else
       case Admission.begin_request(state.gate, state.lease, byte_size(state.buffer), deadline) do
         :ok ->
-          timeout = min(Lifecycle.remaining(header_deadline), Lifecycle.remaining(deadline))
-          timer = Process.send_after(self(), {:gaoxy_http_header_timeout, token}, timeout)
-
-          process(socket, %{
-            state
-            | phase: :header,
-              deadline: deadline,
-              header_timer: timer,
-              header_token: token
-          })
+          # begin_request already charged this delivery. Only a subsequent
+          # header fragment changes the buffered bytes before parsing.
+          start_headers(socket, %{state | deadline: deadline}, header_deadline)
 
         {:error, _} ->
           overload(socket, %{state | deadline: deadline})
@@ -284,6 +276,19 @@ defmodule Gaoxy.HTTP.Connection do
     case update(state, byte_size(state.buffer), state.deadline) do
       :ok -> parse(socket, state)
       {:error, _} -> {:close, state}
+    end
+  end
+
+  defp start_headers(socket, state, header_deadline) do
+    timeout = Lifecycle.remaining(min(header_deadline, state.deadline))
+
+    if timeout == 0 do
+      Diagnostics.failure(:headers, :header_timeout)
+      {:close, state}
+    else
+      token = make_ref()
+      timer = Process.send_after(self(), {:gaoxy_http_header_timeout, token}, timeout)
+      parse(socket, %{state | phase: :header, header_timer: timer, header_token: token})
     end
   end
 

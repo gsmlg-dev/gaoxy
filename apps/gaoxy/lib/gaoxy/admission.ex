@@ -1273,21 +1273,8 @@ defmodule Gaoxy.Admission do
     end
   end
 
-  def handle_info({:budget_unused, receipt, owner}, state) do
-    lease = %{budget_receipt: receipt, budget_owner: owner, pid: owner}
-
-    case Budget.release(state, lease, fn state, _, _ -> state end) do
-      {:ok, state} ->
-        {:noreply, state}
-
-      {:error, :budget_pending, state} ->
-        Process.send_after(self(), {:budget_unused, receipt, owner}, 10)
-        {:noreply, state}
-
-      {:error, _, state} ->
-        {:noreply, state}
-    end
-  end
+  def handle_info({:budget_unused, _, _} = terminal, state),
+    do: {:noreply, settle_terminal(state, terminal)}
 
   def handle_info({:settle_lease, ref}, state), do: {:noreply, settle_lease(state, ref)}
 
@@ -1823,6 +1810,14 @@ defmodule Gaoxy.Admission do
   defp settle_terminal(state, {:spawn, token}), do: settle_spawn(state, token)
   defp settle_terminal(state, {:lease, ref}), do: settle_lease(state, ref)
   defp settle_terminal(state, {:cleanup, token}), do: settle_cleanup(state, token)
+
+  # A late reservation has no local lease whose DOWN could release it.
+  # Keep its receipt until release settles, just like other terminal work.
+  defp settle_terminal(state, {:budget_unused, receipt, owner} = terminal) do
+    lease = %{budget_receipt: receipt, budget_owner: owner, pid: owner}
+    commit = fn state, _, _ -> clear_terminal(state, terminal) end
+    terminal_result(Budget.release(state, lease, commit), terminal)
+  end
 
   defp budget_pending?(%{budget: %{pending: pending}}), do: not is_nil(pending)
   defp budget_pending?(_), do: false
