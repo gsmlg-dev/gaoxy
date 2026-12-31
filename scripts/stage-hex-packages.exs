@@ -50,7 +50,16 @@ defmodule StageHexPackages do
           raise "source application/version mismatch: #{path}"
         end
 
-        deps = Enum.map(config[:deps], &dependency(&1, sibling_requirement, app))
+        deps =
+          Enum.map(config[:deps], fn
+            # HTTP/1 body reads depend on the matching core admission API.
+            {:gaoxy, [in_umbrella: true]} when app == :gaoxy_http ->
+              {:gaoxy, "#{sibling_requirement} and >= #{version}"}
+
+            dep ->
+              dependency(dep, sibling_requirement, app)
+          end)
+
         readme_file = if app == :websock_adapter, do: "README.gaoxy.md", else: "README.md"
         readme = File.read!(Path.join(path, readme_file))
         {name, app, path, config, application, deps, readme}

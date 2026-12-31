@@ -42,7 +42,7 @@ REQUIREMENTS = {
         "telemetry": ("telemetry", "~> 1.3", False),
     },
     "gaoxy_http": {
-        "gaoxy": ("gaoxy", SIBLING_REQUIREMENT, False),
+        "gaoxy": ("gaoxy", f"{SIBLING_REQUIREMENT} and >= {VERSION}", False),
         "plug": ("plug", "~> 1.20 and >= 1.20.4", False),
         "http_core": ("http_core", "~> 1.0.0-rc.16", False),
         "websock": ("websock", "~> 0.5", False),
