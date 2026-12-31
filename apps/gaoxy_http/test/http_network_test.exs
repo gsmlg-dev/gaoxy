@@ -30,7 +30,7 @@ defmodule Gaoxy.HTTP.NetworkTest do
           send_resp(conn, 200, String.duplicate("a", 2_000))
 
         "/large-body" ->
-          {body, conn} = read_all(conn, "")
+          {body, conn} = read_all(conn, "", length: 512)
           send_resp(conn, 200, Integer.to_string(byte_size(body)))
 
         "/fixed-stream" ->
@@ -84,10 +84,10 @@ defmodule Gaoxy.HTTP.NetworkTest do
       end
     end
 
-    defp read_all(conn, acc) do
-      case read_body(conn) do
+    defp read_all(conn, acc, opts \\ []) do
+      case read_body(conn, opts) do
         {:ok, body, conn} -> {acc <> body, conn}
-        {:more, body, conn} -> read_all(conn, acc <> body)
+        {:more, body, conn} -> read_all(conn, acc <> body, opts)
       end
     end
   end
@@ -333,8 +333,9 @@ defmodule Gaoxy.HTTP.NetworkTest do
     {:ok, server} =
       Gaoxy.HTTP.start_link(
         plug: {Echo, []},
+        # Fund the H1 receive buffers within the same 1 KiB budget.
         limits: %{max_bytes: 1024, max_output: 512},
-        http_limits: %{max_read_chunk: 512}
+        http_limits: %{max_read_chunk: 128, max_buffer_bytes: 128}
       )
 
     on_exit(fn -> Gaoxy.stop(server) end)
@@ -353,7 +354,8 @@ defmodule Gaoxy.HTTP.NetworkTest do
       Gaoxy.HTTP.start_link(
         plug: {Echo, []},
         limits: %{max_bytes: 4096},
-        http_limits: %{max_read_chunk: 512, max_buffer_bytes: 1024}
+        # Keep the protocol reserve and Plug's final copy within 4 KiB.
+        http_limits: %{max_read_chunk: 512, max_buffer_bytes: 512}
       )
 
     on_exit(fn -> Gaoxy.stop(server) end)
