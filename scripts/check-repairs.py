@@ -71,7 +71,7 @@ SUITES = {
     ],
     'component': [
         ('apps/gaoxy_proxy/test/destination_policy_test.exs', 8),
-        ('apps/gaoxy_http/test/body_accounting_window_test.exs', 16),
+        ('apps/gaoxy_http/test/body_accounting_window_test.exs', 21),
         ('apps/gaoxy/test/resource_budget_admission_test.exs', 63),
         ('apps/gaoxy/test/admission_headroom_test.exs', 8),
         ('apps/gaoxy_http/test/resource_budget_phoenix_test.exs', 1),
@@ -106,7 +106,7 @@ SUITES = {
         ('apps/gaoxy_http/test/shared_header_stream_network_test.exs', 5),
         ('apps/gaoxy_http/test/http_diagnostics_test.exs', 8),
         ('apps/gaoxy_http/test/http2_diagnostics_test.exs', 9),
-        ('apps/gaoxy_http/test/body_accounting_window_network_test.exs', 9),
+        ('apps/gaoxy_http/test/body_accounting_window_network_test.exs', 11),
         ('apps/gaoxy/test/resource_budget_stream_network_test.exs', 30),
         ('apps/gaoxy_http3/test/resource_budget_network_test.exs', 2),
         ('apps/gaoxy_http3/test/resource_budget_churn_network_test.exs', 3),

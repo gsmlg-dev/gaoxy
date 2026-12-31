@@ -64,14 +64,16 @@ defmodule Gaoxy.PlugAdapter do
         {:error, :invalid_read_timeout}
 
       true ->
-        read_body(
-          exchange,
-          length,
-          read_length,
-          min(timeout, exchange.limits.read_timeout),
-          [],
-          0
-        )
+        with {:ok, prepared} <- Exchange.prepare_plug_body(exchange, length) do
+          read_body(
+            prepared,
+            length,
+            read_length,
+            min(timeout, exchange.limits.read_timeout),
+            [],
+            0
+          )
+        end
     end
   end
 
@@ -151,9 +153,9 @@ defmodule Gaoxy.PlugAdapter do
   defp release_body(exchange) do
     next = %{exchange | adapter_body_bytes: 0, body_window: nil}
 
-    case update_body(next) do
-      :ok ->
-        {:ok, next}
+    case Exchange.settle_plug_body(exchange, next) do
+      {:ok, _} = result ->
+        result
 
       {:error, reason} ->
         # A timed-out update can still be queued at the gate. Order its cleanup
@@ -162,9 +164,6 @@ defmodule Gaoxy.PlugAdapter do
         {:error, reason}
     end
   end
-
-  defp update_body(exchange),
-    do: Exchange.update_body_retention(exchange, Exchange.retained_bytes(exchange))
 
   defp defer_body_release(exchange),
     do: Exchange.defer_body_retention(exchange, Exchange.retained_bytes(exchange))

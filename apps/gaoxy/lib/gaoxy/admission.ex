@@ -45,6 +45,12 @@ defmodule Gaoxy.Admission do
   def repartition_until(gate, lease, accounting, operation, deadline),
     do: GenServer.call(gate, {:repartition_until, lease, accounting, operation, deadline}, 50)
 
+  # Read-only proof of the last settled allocation. This never submits a
+  # global budget mutation or replays an old (possibly superseded) receipt.
+  def confirm_credit(gate, lease, expected, accounting, timeout)
+      when expected == :capture or is_reference(expected),
+      do: GenServer.call(gate, {:confirm_credit, lease, expected, accounting}, timeout)
+
   def end_request(gate, lease, accounting, deadline),
     do: GenServer.call(gate, {:end_request, lease, accounting, deadline}, 50)
 
@@ -410,6 +416,19 @@ defmodule Gaoxy.Admission do
   def handle_call(:budget_client, {service, _}, %{service: service} = state),
     do: {:reply, if(state.budget, do: {:ok, state.budget.client}, else: {:ok, nil}), state}
 
+  def handle_call({:confirm_credit, ref, expected, accounting}, {pid, _}, state) do
+    case state.leases[ref] do
+      %{pid: ^pid, request_active: true, request_generation: generation, accounting: current}
+      when expected == :capture or expected == generation ->
+        if expected == :capture or (state.update_pending == nil and not budget_pending?(state)),
+          do: {:reply, {:ok, generation, current == accounting}, state},
+          else: {:reply, {:error, :budget_pending}, state}
+
+      _ ->
+        {:reply, {:error, :stale_generation}, state}
+    end
+  end
+
   def handle_call({:end_request, ref, bytes, deadline}, {pid, _}, state) do
     case state.leases[ref] do
       %{pid: ^pid} = lease ->
@@ -627,6 +646,13 @@ defmodule Gaoxy.Admission do
                 if action in [:begin_request, :upgrade, :begin_stream] or lease.deadline == nil,
                   do: deadline,
                   else: lease.deadline
+
+              # The lease survives keep-alive, while a single request may have
+              # several accounting updates (for example a 103 response).
+              replacement =
+                if action == :begin_request,
+                  do: Map.put(replacement, :request_generation, make_ref()),
+                  else: replacement
 
               %{
                 replacement

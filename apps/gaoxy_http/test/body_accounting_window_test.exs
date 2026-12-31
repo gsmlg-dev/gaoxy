@@ -248,6 +248,121 @@ defmodule Gaoxy.HTTP.BodyAccountingWindowTest do
     assert allocation(context) == before
   end
 
+  test "a settled fixed-length read authorizes the next read without another ledger change" do
+    {context, settled} = settled_read()
+    before = allocation(context)
+    assert before.accounting == Exchange.accounting(settled, Exchange.retained_bytes(settled))
+
+    assert {:ok, read} = prepare_read(settled)
+    assert :ok = Exchange.reserve_body_retention(read, 4)
+    assert {:ok, "efgh", body, ""} = Body.read(read.body, "efgh", 4)
+    assert {:ok, next} = Exchange.settle_plug_body(%{read | body: body}, %{settled | body: body})
+    assert next.body_window == nil
+    assert Exchange.body_complete?(next)
+    assert allocation(context) == before
+  end
+
+  test "prepaid reads reject even a one-byte overflow without enlarging the receipt" do
+    {context, settled} = settled_read()
+    before = allocation(context)
+    credit = before.accounting.temporary_bytes
+    assert {:ok, read} = prepare_read(settled)
+    available = credit - read.adapter_body_bytes
+    assert :ok = Exchange.reserve_body_retention(read, available)
+    assert {:error, :byte_limit} = Exchange.reserve_body_retention(read, available + 1)
+
+    assert {:error, :byte_limit} =
+             Exchange.reserve_plug_body(%{read | adapter_body_bytes: credit + 1})
+
+    assert allocation(context) == before
+  end
+
+  test "read receipts and active windows reject a different owner, a different lease or expiry" do
+    {context, settled} = settled_read()
+    before = allocation(context)
+    assert {:ok, read} = prepare_read(settled)
+
+    for exchange <- [settled, read] do
+      assert {:error, :stale_generation} =
+               Task.async(fn -> prepare_read(exchange) end)
+               |> Task.await(1_000)
+
+      assert {:error, :stale_generation} =
+               prepare_read(%{exchange | lease: make_ref()})
+
+      assert {:error, :timeout} =
+               prepare_read(%{exchange | deadline: Lifecycle.deadline(0)})
+    end
+
+    assert allocation(context) == before
+  end
+
+  test "ending or replacing a request on the same lease invalidates settled read credit" do
+    {context, settled} = settled_read()
+    original = allocation(context).accounting
+    idle = %{original | retained_bytes: 0, temporary_bytes: 0, transport_bytes: 0}
+    assert :ok = Admission.end_request(settled.gate, settled.lease, idle, deadline())
+    assert snapshot(context).usage == 0
+    assert_stale_read(context, settled)
+    assert :ok = Admission.begin_request(settled.gate, settled.lease, original, deadline())
+    assert_stale_read(context, settled)
+  end
+
+  defp assert_stale_read(context, settled) do
+    before = allocation(context)
+
+    for length <- [4, 8] do
+      assert {:error, :stale_generation} =
+               Gaoxy.PlugAdapter.read_req_body(settled, length: length)
+
+      assert allocation(context) == before
+    end
+  end
+
+  test "an unconfirmed budget mutation cannot authorize a prepaid read" do
+    {context, settled} = settled_read()
+    original = allocation(context).accounting
+    changed = %{original | retained_bytes: 0, temporary_bytes: 0, transport_bytes: 0}
+    authority = GenServer.whereis(context.server)
+
+    :ok = :sys.suspend(authority)
+
+    try do
+      # This ordinary update does not have a caller-supplied operation ID.
+      # Its global result is pending even though update_pending remains nil.
+      assert {:error, :budget_timeout} =
+               Admission.update(settled.gate, settled.lease, changed, 1_000)
+
+      assert {:error, :budget_pending} = Gaoxy.PlugAdapter.read_req_body(settled, length: 4)
+    after
+      :sys.resume(authority)
+    end
+  end
+
+  defp prepare_read(exchange) do
+    with {:ok, prepared} <- Exchange.prepare_plug_body(exchange, 4) do
+      Exchange.reserve_plug_body(%{prepared | adapter_body_bytes: 8}, 4)
+    end
+  end
+
+  defp settled_read do
+    context = funded(buffer: "abcd")
+    initial = context.exchange
+
+    assert :ok =
+             Admission.begin_request(
+               initial.gate,
+               initial.lease,
+               allocation(context).accounting,
+               deadline()
+             )
+
+    assert {:more, "abcd", settled} = Gaoxy.PlugAdapter.read_req_body(context.exchange, length: 4)
+    assert settled.buffer == ""
+    assert settled.body_window == nil
+    {context, settled}
+  end
+
   defp funded(options \\ []) do
     identity = make_ref()
 
@@ -329,6 +444,7 @@ defmodule Gaoxy.HTTP.BodyAccountingWindowTest do
 
     memberships = %{connection: make_ref(), request: make_ref()}
     initial = exchange(gate, nil, memberships)
+    initial = %{initial | buffer: Keyword.get(options, :buffer, initial.buffer)}
     accounting = Exchange.accounting(initial, Exchange.retained_bytes(initial))
     assert {:ok, lease} = Admission.acquire(gate, accounting, kind: :connection)
 

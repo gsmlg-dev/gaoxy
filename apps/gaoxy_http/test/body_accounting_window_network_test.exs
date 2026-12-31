@@ -18,6 +18,16 @@ defmodule Gaoxy.HTTP.BodyAccountingWindowNetworkTest do
       Plug.Conn.send_resp(conn, 200, "ready")
     end
 
+    def call(%{request_path: "/hints"} = conn, _options) do
+      {:more, "abcd", conn} = Plug.Conn.read_body(conn, length: 4)
+      conn = Plug.Conn.inform!(conn, 103, [])
+
+      case Plug.Conn.read_body(conn, length: 4) do
+        {:ok, "efgh", conn} -> Plug.Conn.send_resp(conn, 200, "complete")
+        {:error, reason} -> Plug.Conn.send_resp(conn, 500, inspect(reason))
+      end
+    end
+
     def call(conn, options) do
       {Gaoxy.PlugAdapter, exchange} = conn.adapter
       send(options.owner, {:reading, self(), exchange.deadline})
@@ -111,6 +121,38 @@ defmodule Gaoxy.HTTP.BodyAccountingWindowNetworkTest do
     assert_window_bound(counts, "content_length_plug_1_mib_tight_budget")
     assert %{retained_high_water: high} = Gaoxy.status(server, :http)
     assert high > 0 and high <= limit
+    assert_clean_stop(server, socket)
+  end
+
+  test "successive 1 MiB fixed-length Plug reads reuse settled protocol credit" do
+    body = payload(@body_size)
+    limits = %{@upload_limits | max_buffer_bytes: 524_288}
+    {server, socket} = start_server([http_limits: limits], length: 1_048_576)
+
+    counts =
+      accounting_counts(fn ->
+        :ok = :gen_tcp.send(socket, content_length(body))
+        assert_complete(socket, body, 4)
+      end)
+
+    # The first read must settle before the remaining four can reuse its credit.
+    assert_window_bound(counts, "content_length_plug_1_mib_prepaid", 12)
+    assert_clean_stop(server, socket)
+  end
+
+  test "informational responses between fixed-length reads preserve live request credit" do
+    {server, socket} = start_server([])
+
+    :ok =
+      :gen_tcp.send(
+        socket,
+        "POST /hints HTTP/1.1\r\nHost: localhost\r\nContent-Length: 8\r\n\r\nabcd"
+      )
+
+    # Hold the suffix until the first read has settled with an empty H1 buffer.
+    assert {103, "", ""} = response(socket)
+    :ok = :gen_tcp.send(socket, "efgh")
+    assert {200, "complete", ""} = response(socket)
     assert_clean_stop(server, socket)
   end
 

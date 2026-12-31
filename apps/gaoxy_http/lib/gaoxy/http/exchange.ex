@@ -598,6 +598,18 @@ defmodule Gaoxy.HTTP.Exchange do
   defp send_window(exchange, chunk), do: Socket.send(exchange.socket, chunk)
 
   @doc false
+  def update_body_retention(%{body_window: %{kind: :prepaid}} = exchange, bytes) do
+    # This path never mutates the ledger. Even an unexpected change to the
+    # decoder's bounds must not grow the charge behind the receipt's back.
+    cond do
+      not body_window_owner?(exchange) -> {:error, :stale_generation}
+      not Process.alive?(exchange.gate) -> {:error, :closed}
+      Gaoxy.Lifecycle.remaining(exchange.deadline) == 0 -> {:error, :timeout}
+      bytes > exchange.body_window.ceiling -> {:error, :byte_limit}
+      true -> :ok
+    end
+  end
+
   def update_body_retention(exchange, bytes) do
     deadline = operation_deadline(exchange)
 
@@ -640,6 +652,10 @@ defmodule Gaoxy.HTTP.Exchange do
 
   @doc false
   def reserve_plug_body(exchange, remaining \\ 0)
+
+  def reserve_plug_body(%{body_window: %{kind: :prepaid}} = exchange, _remaining) do
+    with :ok <- update_body_retention(exchange, retained_bytes(exchange)), do: {:ok, exchange}
+  end
 
   def reserve_plug_body(
         %{transport: nil, funding: funding, body_window: window} = exchange,
@@ -719,6 +735,100 @@ defmodule Gaoxy.HTTP.Exchange do
       error -> error
     end
   end
+
+  # Validate before entering the reservation/cleanup loop. A rejected
+  # receipt owns nothing to release, even if the next read is larger or
+  # would fall back to normal accounting for a short final chunk.
+  @doc false
+  def prepare_plug_body(
+        %{body_window: nil, funding: %{read_receipt: {generation, baseline}}} = exchange,
+        length
+      ) do
+    with {:ok, ^generation, matches} <- confirm_credit(exchange, generation, baseline) do
+      if matches and prepaid_read?(exchange, length),
+        do: {:ok, put_body_window(exchange, exchange.funding.total, :prepaid)},
+        else: {:ok, exchange}
+    end
+  end
+
+  def prepare_plug_body(exchange, _), do: {:ok, exchange}
+
+  # A successful settlement establishes the exact retained/temporary split.
+  # With an empty H1 buffer a fixed-length decoder never reads past its credit.
+  # At each step the live prefix plus four copies of the current demand is
+  # bounded by length + 3 * demand. Flattening needs at most twice the length.
+  defp prepaid_read?(
+         %{
+           body: %{phase: {:length, left}},
+           buffer: "",
+           poll_buffer_bytes: 0,
+           funding: %{read_receipt: {_, baseline}}
+         } = exchange,
+         length
+       )
+       when length > 0 and length <= @max_read_ahead and left >= length do
+    retained = retained_bytes(exchange) - exchange.adapter_body_bytes
+    demand = min(length, exchange.limits.max_read_chunk)
+    required = max(2 * length, length + 3 * demand)
+
+    baseline == accounting(exchange, retained) and
+      exchange.funding.total - retained >= required and
+      (not exchange.request.expect_continue or exchange.expect_sent)
+  end
+
+  defp prepaid_read?(_, _), do: false
+
+  defp confirm_credit(exchange, expected, baseline) do
+    timeout = min(exchange.limits.read_timeout, Gaoxy.Lifecycle.remaining(exchange.deadline))
+
+    if timeout == 0,
+      do: {:error, :timeout},
+      else: Admission.confirm_credit(exchange.gate, exchange.lease, expected, baseline, timeout)
+  catch
+    :exit, {:timeout, _} -> {:error, :timeout}
+    :exit, _ -> {:error, :closed}
+  end
+
+  @doc false
+  def settle_plug_body(previous, %{transport: nil, funding: funding} = next)
+      when is_map(funding) do
+    baseline = accounting(next, retained_bytes(next))
+
+    case {previous.body_window, Map.get(funding, :read_receipt)} do
+      {%{kind: :prepaid}, {_, ^baseline}} ->
+        with :ok <- update_body_retention(previous, baseline.retained_bytes), do: {:ok, next}
+
+      _ ->
+        with :ok <- update_body_retention(next, baseline.retained_bytes) do
+          capture_read_credit(next, baseline)
+        end
+    end
+  end
+
+  def settle_plug_body(_, next) do
+    with :ok <- update_body_retention(next, retained_bytes(next)), do: {:ok, next}
+  end
+
+  defp capture_read_credit(
+         %{body: %{phase: {:length, _}}, buffer: "", poll_buffer_bytes: 0} = exchange,
+         baseline
+       ) do
+    # Capturing the request identity after settlement is optional. Only the
+    # next prepare call may authorize using this credit without a mutation.
+    case confirm_credit(exchange, :capture, baseline) do
+      {:ok, generation, true} ->
+        {:ok,
+         %{exchange | funding: Map.put(exchange.funding, :read_receipt, {generation, baseline})}}
+
+      _ ->
+        discard_read_credit(exchange)
+    end
+  end
+
+  defp capture_read_credit(exchange, _), do: discard_read_credit(exchange)
+
+  defp discard_read_credit(exchange),
+    do: {:ok, %{exchange | funding: Map.delete(exchange.funding, :read_receipt)}}
 
   # H1 has just settled the response head. Its remaining temporary credit
   # covers one synchronous pread and the send of those same bytes. Keep
