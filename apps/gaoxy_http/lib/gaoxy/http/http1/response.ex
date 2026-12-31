@@ -415,7 +415,7 @@ defmodule Gaoxy.HTTP.HTTP1.Response do
     {:ok, file} = :file.open(filename, [:read, :binary, :raw])
 
     try do
-      file_loop(exchange, file, offset, length)
+      file_loop(Exchange.file_window(exchange), file, offset, length)
     after
       :file.close(file)
     end

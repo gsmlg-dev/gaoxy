@@ -90,7 +90,7 @@ defmodule Gaoxy.PlugAdapter do
         body_error(exchange, :timeout)
 
       true ->
-        case reserve_body(exchange, bytes) do
+        case reserve_body(exchange, bytes, remaining) do
           {:ok, reserved} ->
             case Exchange.read_body_step(reserved, demand, timeout, :per_socket_read) do
               {:more, "", next} ->
@@ -143,9 +143,9 @@ defmodule Gaoxy.PlugAdapter do
     end
   end
 
-  defp reserve_body(exchange, bytes) do
+  defp reserve_body(exchange, bytes, remaining \\ 0) do
     next = %{exchange | adapter_body_bytes: bytes}
-    Exchange.reserve_plug_body(next)
+    Exchange.reserve_plug_body(next, remaining)
   end
 
   defp release_body(exchange) do

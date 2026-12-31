@@ -26,6 +26,42 @@ defmodule Gaoxy.HTTP.BodyAccountingWindowTest do
     end
   end
 
+  test "fixed-length reads fund one bounded flatten without repeated ledger growth" do
+    context = funded()
+    exchange = context.exchange
+    body = Body.new({:length, 100 * @mib}, exchange.limits)
+    first = %{exchange | body: body, adapter_body_bytes: 256}
+
+    assert {:ok, reserved} = Exchange.reserve_plug_body(first, 100 * @mib)
+    before = allocation(context)
+    assert snapshot(context).temporary_bytes >= 2 * @mib
+    assert snapshot(context).temporary_bytes < 3 * @mib
+
+    for size <- [div(@mib, 2), @mib, 2 * @mib] do
+      assert {:ok, _} = Exchange.reserve_plug_body(%{reserved | adapter_body_bytes: size})
+      assert allocation(context) == before
+    end
+  end
+
+  test "fixed-length headroom honours both the read bound and existing completion credit" do
+    context = funded(hard_limit: @mib)
+    exchange = context.exchange
+    body = Body.new({:length, 8 * @mib}, exchange.limits)
+    first = %{exchange | body: body, adapter_body_bytes: 256}
+
+    assert {:ok, small} = Exchange.reserve_plug_body(first, 128)
+    assert %{ceiling: ceiling} = small.body_window
+    assert ceiling < @mib
+
+    short = %{exchange | adapter_body_bytes: 256}
+    assert {:ok, last} = Exchange.reserve_plug_body(short, 100 * @mib)
+    assert %{ceiling: ^ceiling} = last.body_window
+
+    assert {:ok, bounded} = Exchange.reserve_plug_body(first, @mib)
+    assert %{ceiling: ^ceiling} = bounded.body_window
+    assert snapshot(context).temporary_bytes == ceiling
+  end
+
   test "a confirmed window charges its whole envelope as temporary and reuses its receipt" do
     context = funded()
     projected = %{context.exchange | adapter_body_bytes: 4_096}
@@ -177,10 +213,39 @@ defmodule Gaoxy.HTTP.BodyAccountingWindowTest do
     test "ambiguous #{@reason} never retries an exact reservation or installs a window" do
       gate = start_supervised!({RejectingGate, {self(), @reason}})
       exchange = exchange(gate, make_ref(), %{connection: make_ref(), request: make_ref()})
-      assert {:error, @reason} = Exchange.reserve_plug_body(exchange)
-      assert_receive {:admission_attempt, ^gate, _, _}
-      refute_receive {:admission_attempt, ^gate, _, _}, 0
+
+      for length <- [0, @mib] do
+        assert {:error, @reason} = Exchange.reserve_plug_body(exchange, length)
+        assert_receive {:admission_attempt, ^gate, _, _}
+        refute_receive {:admission_attempt, ^gate, _, _}, 0
+      end
     end
+  end
+
+  test "a file window reuses only funded credit on the live request and lease" do
+    context = funded()
+    before = allocation(context)
+    credit = before.accounting.temporary_bytes
+    limits = Map.put(context.exchange.limits, :max_write_chunk, credit)
+    exchange = %{context.exchange | limits: limits}
+    oversized = put_in(exchange.limits.max_write_chunk, credit + 1)
+    assert Exchange.file_window(oversized) == oversized
+
+    window = Exchange.file_window(exchange)
+    assert :ok = Exchange.reserve_body_retention(window, credit)
+    assert allocation(context) == before
+
+    assert {:error, :stale_generation} =
+             Task.async(fn -> Exchange.reserve_body_retention(window, 1) end)
+             |> Task.await(1_000)
+
+    assert {:error, :stale_generation} =
+             Exchange.reserve_body_retention(%{window | lease: make_ref()}, 1)
+
+    assert {:error, :timeout} =
+             Exchange.reserve_body_retention(%{window | deadline: Lifecycle.deadline(0)}, 1)
+
+    assert allocation(context) == before
   end
 
   defp funded(options \\ []) do

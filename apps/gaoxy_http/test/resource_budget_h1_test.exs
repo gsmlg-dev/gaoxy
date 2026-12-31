@@ -11,6 +11,12 @@ defmodule Gaoxy.HTTP.ResourceBudgetH1Test do
       send(owner, {:budget_h1, self(), exchange.request.path})
 
       receive do
+        {:file, path} ->
+          case Response.send_file(exchange, 200, [], path, 3, 8_193) do
+            {:error, reason} -> {:error, reason, exchange}
+            result -> result
+          end
+
         :respond ->
           if exchange.request.path == "/upload",
             do: echo(exchange, ""),
@@ -28,6 +34,98 @@ defmodule Gaoxy.HTTP.ResourceBudgetH1Test do
         {:error, reason, next} -> {:error, reason, next}
       end
     end
+  end
+
+  @tag :tmp_dir
+  test "funded file chunks keep progressing while the budget authority is suspended", %{
+    tmp_dir: directory
+  } do
+    {server, socket, worker, path, body} = file_request(directory)
+    handler = make_ref()
+    authority = GenServer.whereis(ResourceBudget.server())
+    count = :atomics.new(1, [])
+
+    # Hold global accounting between consecutive successful socket writes.
+    # The request has already paid for this bounded window, including the
+    # final shorter block. Each send must still emit its own terminal result.
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:gaoxy, :send],
+        fn
+          _, %{bytes: 4_096}, %{outcome: :ok}, _ ->
+            case :atomics.add_get(count, 1, 1) do
+              1 -> :sys.suspend(authority)
+              2 -> :sys.resume(authority)
+            end
+
+          _, _, _, _ ->
+            :ok
+        end,
+        nil
+      )
+
+    try do
+      send(worker, {:file, path})
+      assert response(socket) == {200, body}
+      assert :atomics.get(count, 1) == 2
+    after
+      :telemetry.detach(handler)
+      :sys.resume(authority)
+      :gen_tcp.close(socket)
+    end
+
+    await(server, &(&1.active_connections == 0 and &1.active_requests == 0 and &1.usage == 0))
+  end
+
+  @tag :tmp_dir
+  test "a funded file send can wait for the gate within its write deadline", %{
+    tmp_dir: directory
+  } do
+    {server, socket, worker, path, body} = file_request(directory)
+    handler = make_ref()
+    owner = self()
+
+    # Delay the reply for the one-byte final block beyond the short budget
+    # RPC timeout. The write itself still has time to finish.
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:gaoxy, :send_started],
+        fn
+          _, %{bytes: 1}, _, _ ->
+            send(owner, {:writing, self()})
+
+            receive do
+              ^handler -> :ok
+            after
+              @timeout -> :ok
+            end
+
+          _, _, _, _ ->
+            :ok
+        end,
+        nil
+      )
+
+    try do
+      monitor = Process.monitor(worker)
+      send(worker, {:file, path})
+      assert_receive {:writing, gate}, @timeout
+
+      try do
+        refute_receive {:DOWN, ^monitor, :process, ^worker, _}, 100
+      after
+        send(gate, handler)
+      end
+
+      assert response(socket) == {200, body}
+    after
+      :telemetry.detach(handler)
+      :gen_tcp.close(socket)
+    end
+
+    await(server, &(&1.active_connections == 0 and &1.active_requests == 0 and &1.usage == 0))
   end
 
   test "existing requests and new listeners share a budget across distribution startup" do
@@ -142,6 +240,18 @@ defmodule Gaoxy.HTTP.ResourceBudgetH1Test do
     await(server, &(&1.active_connections == 2 and &1.active_requests == 0))
     for socket <- sockets, do: :gen_tcp.close(socket)
     await(server, &(&1.active_connections == 0 and &1.usage == 0))
+  end
+
+  defp file_request(directory) do
+    path = Path.join(directory, "body")
+    body = :binary.copy("abcd", 2_048) <> "!"
+    File.write!(path, ["pre", body, "tail"])
+    server = server(http_limits: %{request_timeout: @timeout, max_read_chunk: 4_096})
+    socket = connect(server)
+    request(socket, "/file")
+    assert_receive {:budget_h1, worker, "/file"}, @timeout
+
+    {server, socket, worker, path, body}
   end
 
   defp server(extra \\ []) do

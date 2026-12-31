@@ -549,12 +549,12 @@ defmodule Gaoxy.HTTP.Exchange do
     {chunk, size, rest} = take_chunk(pending, limit, [], 0)
 
     operation = make_ref()
-    deadline = operation_deadline(exchange)
+    {write, deadline} = send_context(exchange)
 
     with :ok <- reserve_body_retention(exchange, size),
          :ok <-
            Admission.start_send_until(exchange.gate, exchange.lease, size, operation, deadline) do
-      result = if size == 0, do: :ok, else: send_window(exchange, chunk)
+      result = if size == 0, do: :ok, else: send_window(write, chunk)
       _ = Admission.finish_send_async(exchange.gate, exchange.lease, operation, result)
 
       case update_body_retention(exchange, retained_bytes(exchange)) do
@@ -570,6 +570,15 @@ defmodule Gaoxy.HTTP.Exchange do
       end
     end
   end
+
+  # Funded file writes do not request a new budget. Give the gate and the
+  # socket one shared, finite write deadline, bounded by the request lifetime.
+  defp send_context(%{body_window: %{kind: :file}} = exchange) do
+    deadline = min(exchange.deadline, Gaoxy.Lifecycle.deadline(exchange.limits.write_timeout))
+    {%{exchange | deadline: deadline}, deadline}
+  end
+
+  defp send_context(exchange), do: {exchange, operation_deadline(exchange)}
 
   defp send_window(%{deadline: deadline} = exchange, chunk)
        when is_integer(deadline) or deadline == :infinity do
@@ -619,6 +628,7 @@ defmodule Gaoxy.HTTP.Exchange do
   # Keep the entire promise temporary: a Safety sample must never forgive
   # unmaterialized headroom as an already-observed retained baseline.
   @body_window_bytes 262_144
+  @max_read_ahead 1_048_576
   @body_window_rejections [
     :byte_limit,
     :memory_hard_limit,
@@ -629,9 +639,27 @@ defmodule Gaoxy.HTTP.Exchange do
   ]
 
   @doc false
-  def reserve_plug_body(%{transport: nil, funding: funding, body_window: window} = exchange)
+  def reserve_plug_body(exchange, remaining \\ 0)
+
+  def reserve_plug_body(
+        %{transport: nil, funding: funding, body_window: window} = exchange,
+        remaining
+      )
       when is_map(funding) and window != :disabled do
-    bytes = retained_bytes(exchange)
+    # For a known-length read, also cover the final flatten on the first
+    # reservation. Never size this promise from Content-Length alone. Larger
+    # reads still grow incrementally, and no buffer is allocated here.
+    headroom =
+      case {window, exchange.body.phase} do
+        {nil, {:length, left}} ->
+          planned = min(@max_read_ahead, min(left, remaining))
+          max(0, 2 * planned - exchange.adapter_body_bytes)
+
+        _ ->
+          0
+      end
+
+    bytes = retained_bytes(exchange) + headroom
 
     # Cover native backing/tail copies and framing retained between Plug pieces,
     # including one-byte reads of chunk lines/trailers. Exact inner reservations
@@ -665,16 +693,11 @@ defmodule Gaoxy.HTTP.Exchange do
                operation_deadline(exchange)
              ) do
           :ok ->
-            {:ok,
-             %{
-               exchange
-               | body_window: %{
-                   owner: self(),
-                   gate: exchange.gate,
-                   lease: exchange.lease,
-                   ceiling: ceiling
-                 }
-             }}
+            {:ok, put_body_window(exchange, ceiling, :read)}
+
+          {:error, reason} when reason in @body_window_rejections and headroom > 0 ->
+            # Preserve the smaller incremental window under a tight budget.
+            reserve_plug_body(exchange, 0)
 
           {:error, reason} when reason in @body_window_rejections ->
             # Optional headroom must not reject work that fits existing completion
@@ -690,11 +713,35 @@ defmodule Gaoxy.HTTP.Exchange do
     :exit, _ -> {:error, :closed}
   end
 
-  def reserve_plug_body(exchange) do
+  def reserve_plug_body(exchange, _remaining) do
     case update_body_retention(exchange, retained_bytes(exchange)) do
       :ok -> {:ok, exchange}
       error -> error
     end
+  end
+
+  # H1 has just settled the response head. Its remaining temporary credit
+  # covers one synchronous pread and the send of those same bytes. Keep
+  # the retained baseline unchanged and the window local to the file loop.
+  @doc false
+  def file_window(%{transport: nil, body_window: nil, funding: %{total: total}} = exchange) do
+    if retained_bytes(exchange) + exchange.limits.max_write_chunk <= total,
+      do: put_body_window(exchange, total, :file),
+      else: exchange
+  end
+
+  def file_window(exchange), do: exchange
+
+  defp put_body_window(exchange, ceiling, kind) do
+    window = %{
+      kind: kind,
+      owner: self(),
+      gate: exchange.gate,
+      lease: exchange.lease,
+      ceiling: ceiling
+    }
+
+    %{exchange | body_window: window}
   end
 
   defp body_window_owner?(%{body_window: %{owner: owner, gate: gate, lease: lease}} = exchange),

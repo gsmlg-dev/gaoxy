@@ -2,6 +2,7 @@ defmodule Gaoxy.HTTP.BodyAccountingWindowNetworkTest do
   use ExUnit.Case, async: false
 
   @body_size 5 * 1_024 * 1_024
+  @upload_limits %{max_read_chunk: 65_536, max_buffer_bytes: 262_144}
   @call_limit 150
   @accounting_calls [
     {Gaoxy.Admission, :update_until, 5},
@@ -78,6 +79,39 @@ defmodule Gaoxy.HTTP.BodyAccountingWindowNetworkTest do
       assert_window_bound(counts, "content_length_read_chunk_#{@read_chunk}")
       assert_clean_stop(server, socket)
     end
+  end
+
+  test "1 MiB fixed-length Plug reads fund the final copy without repeated window growth" do
+    body = payload(@body_size)
+    {server, socket} = start_server([http_limits: @upload_limits], length: 1_048_576)
+
+    counts =
+      accounting_counts(fn ->
+        :ok = :gen_tcp.send(socket, content_length(body))
+        assert_complete(socket, body, 4)
+      end)
+
+    assert_window_bound(counts, "content_length_plug_1_mib", 20)
+    assert_clean_stop(server, socket)
+  end
+
+  test "1 MiB fixed-length Plug reads fall back when only the optional headroom exceeds the limit" do
+    # Enough for the detached pieces and final copy, below the rounded read-ahead window.
+    limit = 2_300_000
+    body = payload(@body_size)
+    options = [http_limits: @upload_limits, limits: %{max_bytes: limit}]
+    {server, socket} = start_server(options, length: 1_048_576)
+
+    counts =
+      accounting_counts(fn ->
+        :ok = :gen_tcp.send(socket, content_length(body))
+        assert_complete(socket, body, 4)
+      end)
+
+    assert_window_bound(counts, "content_length_plug_1_mib_tight_budget")
+    assert %{retained_high_water: high} = Gaoxy.status(server, :http)
+    assert high > 0 and high <= limit
+    assert_clean_stop(server, socket)
   end
 
   test "5 MiB chunked input and 1024-byte Plug reads use the same accounting bound" do
@@ -205,12 +239,12 @@ defmodule Gaoxy.HTTP.BodyAccountingWindowNetworkTest do
       body
     ]
 
-  defp assert_complete(socket, body) do
+  defp assert_complete(socket, body, more \\ 0) do
     expected = :crypto.hash(:sha256, body)
     size = byte_size(body)
     assert {200, digest, ""} = response(socket)
     assert digest == Base.encode16(expected, case: :lower)
-    assert_receive {:body_complete, ^size, ^expected, 0}, 1_000
+    assert_receive {:body_complete, ^size, ^expected, ^more}, 1_000
   end
 
   defp accounting_counts(operation) do
@@ -232,13 +266,13 @@ defmodule Gaoxy.HTTP.BodyAccountingWindowNetworkTest do
     end
   end
 
-  defp assert_window_bound(counts, label) do
+  defp assert_window_bound(counts, label, limit \\ @call_limit) do
     total = counts.update_until + counts.repartition_until
     IO.puts("BODY_ACCOUNTING_WINDOW #{label} #{inspect(counts)} total=#{total}")
     assert total > 0
 
-    assert total <= @call_limit,
-           "expected at most #{@call_limit} admission calls, got #{inspect(counts)}"
+    assert total <= limit,
+           "expected at most #{limit} admission calls, got #{inspect(counts)}"
   end
 
   defp response(socket, buffer \\ "", deadline \\ nil) do
